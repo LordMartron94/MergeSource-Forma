@@ -105,13 +105,22 @@ struct FormaRuntime {
 
   NexusDataSlabbedList *type_definitions; /* FormaRuntimeTypeDefinition; addresses are stable */
   NexusDataHashMap     *type_names;       /* const char * -> FormaTypeDefinitionID */
+
+  /* The list's addresses by ID: a lookup happens for every value handled, so it is one load. */
+  const FormaRuntimeTypeDefinition **types;
+  uint32                             types_count;
+  uint32                             types_capacity;
 };
 
 /* Summary: an empty-but-for-built-ins registry without logging, for a document's own types. */
 extern FormaRuntime *forma_runtime_registry_create(void);
 
 /* Summary: the definition of a registered ID; the ID must be in range. */
-extern const FormaRuntimeTypeDefinition *forma_runtime_type_get(const FormaRuntime *runtime, FormaTypeDefinitionID definition_id);
+static NEXUS_MAYBE_UNUSED const FormaRuntimeTypeDefinition *forma_runtime_type_get(const FormaRuntime *runtime, FormaTypeDefinitionID definition_id) {
+  NEXUS_PROGRAM_PRECONDITION(definition_id < runtime->types_count, "the type must be registered");
+
+  return runtime->types[definition_id];
+}
 
 /* ---------------------------------------------------------------------------- */
 /* HANDLE                                                                       */
@@ -226,10 +235,22 @@ extern uint64 forma_storage_table_segment_size_get(const FormaTable *table, uint
 extern NexusError *forma_storage_table_reserve(FormaHandle *handle, FormaTable *table, uint32 slot_count);
 
 /* Summary: the address of a slot below the table's capacity, its segment and its place within it. */
-extern byte *forma_storage_table_slot(const FormaTable *table, uint32 slot, uint32 *out_segment, uint32 *out_local);
+static NEXUS_MAYBE_UNUSED byte *forma_storage_table_slot(const FormaTable *table, uint32 slot, uint32 *out_segment, uint32 *out_local) {
+  uint32 segment = 31U - nexus_bits_uint32_leading_zeros((slot >> table->shift) + 1U);
+  uint32 local   = slot - (((1U << segment) - 1U) << table->shift);
+
+  *out_segment = segment;
+  *out_local   = local;
+
+  return table->segments[segment] + ((uint_large)local * table->stride);
+}
 
 /* Summary: the live bits that follow a segment's records. */
-extern uint64 *forma_storage_table_live_bits(const FormaTable *table, uint32 segment);
+static NEXUS_MAYBE_UNUSED uint64 *forma_storage_table_live_bits(const FormaTable *table, uint32 segment) {
+  uint64 capacity = (uint64)1U << (table->shift + segment);
+
+  return (uint64 *)(void *)(table->segments[segment] + (uint_large)((capacity * table->stride + 7U) & ~(uint64)7U));
+}
 
 /* Summary: the whole size of a block of one size class. */
 extern uint32 forma_storage_block_size_get(uint32 size_class);

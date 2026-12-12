@@ -77,7 +77,7 @@ static uint32 f_table_free_slot_find(const FormaTable *table) {
 }
 
 /* TRUE when every text and list member of a value is zero, as appended structs must have them. */
-static boolean f_table_storage_is_clear(const FormaRuntime *runtime, FormaTypeDefinitionID type, const byte *value) {
+static NEXUS_MAYBE_UNUSED boolean f_table_storage_is_clear(const FormaRuntime *runtime, FormaTypeDefinitionID type, const byte *value) {
   const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(runtime, forma_runtime_type_get(runtime, type)->base);
   uint32                            i;
 

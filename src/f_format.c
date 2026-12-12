@@ -5,15 +5,36 @@
 
 #define F_FORMAT_DIMENSIONS_MAX 64U
 
-/* Output that remembers the first failure, so writers need not check every call. */
+#define F_FORMAT_CHUNK_SIZE 4096U
+
+/*
+Output that remembers the first failure, so writers need not check every call. Text is gathered
+in chunks: most pieces are a few characters, and each append to the builder has a fixed cost.
+*/
 typedef struct FormaFormatOut {
   NexusStringBuilder *builder;
   NexusError         *error;
+  uint_large          length;
+  char                chunk[F_FORMAT_CHUNK_SIZE];
 } FormaFormatOut;
 
+static void f_format_flush(FormaFormatOut *out) {
+  out->chunk[out->length] = '\0';
+
+  if (out->length > 0U && out->error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+    out->error = nexus_strings_string_builder_append(out->builder, out->chunk);
+  }
+
+  out->length = 0U;
+}
+
 static void f_format_put(FormaFormatOut *out, const char *text) {
-  if (out->error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-    out->error = nexus_strings_string_builder_append(out->builder, text);
+  while (*text != '\0') {
+    if (out->length == F_FORMAT_CHUNK_SIZE - 1U) {
+      f_format_flush(out);
+    }
+
+    out->chunk[out->length++] = *text++;
   }
 }
 
@@ -41,9 +62,17 @@ static void f_format_signed_put(FormaFormatOut *out, int64 value) {
 
 /* The shortest form that reads back as the same number is not needed; an exact one is. */
 static void f_format_real_put(FormaFormatOut *out, real64 value, int digits) {
-  char text[40];
+  char   text[40];
+  uint64 bits;
 
-  if (value >= -REAL64_MAX_VAL && value <= REAL64_MAX_VAL) {
+  nexus_memory_bytes_copy(&value, &bits, NEXUS_SIZEOF(bits));
+
+  /* Small whole numbers are common in real data and need no conversion; -0 keeps its sign below. */
+  if (bits == 0U) {
+    f_format_put(out, "0");
+  } else if (value > -1.0e9 && value < 1.0e9 && value != 0.0 && (real64)(int32)value == value) {
+    f_format_signed_put(out, (int64)(int32)value);
+  } else if (value >= -REAL64_MAX_VAL && value <= REAL64_MAX_VAL) {
     (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "%.*g", digits, value);
     f_format_put(out, text);
   } else if (value > 0.0) {
@@ -419,6 +448,7 @@ NexusError *forma_format_declarations_write(const FormaRuntime *runtime, const F
 
   out.builder = builder;
   out.error   = NEXUS_PROGRAM_ERROR_SUCCESS();
+  out.length  = 0U;
 
   forma_format_types_order(runtime, types, types_count, order, &order_count);
 
@@ -439,6 +469,8 @@ NexusError *forma_format_declarations_write(const FormaRuntime *runtime, const F
   }
 
   nexus_memory_deallocate(order);
+
+  f_format_flush(&out);
 
   return out.error;
 }
@@ -634,6 +666,7 @@ NexusError *forma_format_write(const FormaHandle *handle, NexusStringBuilder *bu
 
   out.builder = builder;
   out.error   = forma_format_declarations_write(handle->runtime, types, count, builder);
+  out.length  = 0U;
   nexus_memory_deallocate(types);
 
   for (i = 0U; i < handle->tables_capacity && out.error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
@@ -671,6 +704,8 @@ NexusError *forma_format_write(const FormaHandle *handle, NexusStringBuilder *bu
     f_format_put(&out, "\n");
   }
 
+  f_format_flush(&out);
+
   return out.error;
 }
 
@@ -699,11 +734,13 @@ static NexusError *f_format_expect(FormaFormatReader *reader, const char *punctu
 }
 
 static boolean f_format_take(FormaFormatReader *reader, const char *punctuation) {
-  if (!forma_lexer_token_is(forma_lexer_peek(&reader->lexer), punctuation)) {
+  FormaLexer ahead = reader->lexer;
+
+  if (!forma_lexer_token_is(forma_lexer_next(&ahead), punctuation)) {
     return FALSE;
   }
 
-  (void)forma_lexer_next(&reader->lexer);
+  reader->lexer = ahead;
 
   return TRUE;
 }
@@ -850,10 +887,15 @@ static NexusError *f_format_value_read(FormaFormatReader *reader, FormaTypeDefin
     }
 
     return error;
-  case FFR_STRUCT:
+  case FFR_STRUCT: {
+    uint32 next = 0U;
+
     error = f_format_expect(reader, "{");
 
     while (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && !f_format_take(reader, "}")) {
+      uint32 count = definition->info.t_struct.ordered_fields_count;
+      uint32 tried;
+
       error = f_format_expect(reader, ".");
       if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
         break;
@@ -861,13 +903,16 @@ static NexusError *f_format_value_read(FormaFormatReader *reader, FormaTypeDefin
 
       token = forma_lexer_next(&reader->lexer);
 
-      for (i = 0U; i < definition->info.t_struct.ordered_fields_count; i++) {
+      /* Text is written in field order, so the field after the last one is tried first. */
+      for (tried = 0U; tried < count; tried++) {
+        i = next + tried < count ? next + tried : next + tried - count;
+
         if (forma_lexer_token_is(token, definition->info.t_struct.ordered_fields[i].name)) {
           break;
         }
       }
 
-      if (i == definition->info.t_struct.ordered_fields_count) {
+      if (tried == count) {
         return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_SOURCE_UNKNOWN_NAME, "line %u: '%s' has no field '%.*s'", token.line,
                                            definition->definition_name, (int)token.length, token.start);
       }
@@ -877,6 +922,8 @@ static NexusError *f_format_value_read(FormaFormatReader *reader, FormaTypeDefin
         error = f_format_field_read(reader, definition->info.t_struct.ordered_fields + i, value + definition->info.t_struct.offsets[i], depth);
       }
 
+      next = i + 1U;
+
       if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && !f_format_take(reader, ",")) {
         error = f_format_expect(reader, "}");
         break;
@@ -884,6 +931,7 @@ static NexusError *f_format_value_read(FormaFormatReader *reader, FormaTypeDefin
     }
 
     return error;
+  }
   case FFR_UNION:
     error = f_format_expect(reader, "{");
 

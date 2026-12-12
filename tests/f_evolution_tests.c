@@ -101,6 +101,98 @@ static void f_test_parts_check(const FormaHandle *handle, const FTestSchema *sch
   }
 }
 
+/*
+Fields that keep their places beside each other are copied as one run, so the runs are broken in
+every way here: a field put between them, one taken out, and two runs trading places.
+*/
+static void f_test_runs(void) {
+  static const char *const before  = "struct Plain { uint32_t a; float b; float c; uint8_t d; double e; uint16_t f[3]; };";
+  static const char *const after[] = {
+      "struct Plain { uint32_t a; float b; uint32_t extra FORMA_DEFAULT(5); float c; uint8_t d; double e; uint16_t f[3]; };",
+      "struct Plain { uint32_t a; float b; uint8_t d; double e; uint16_t f[3]; };",
+      "struct Plain { double e; uint16_t f[3]; uint32_t a; float b; float c; uint8_t d; };",
+      "struct Plain { uint32_t a; float b; float c; uint8_t d; double e; uint16_t f[3]; };"};
+  FTestRuntime          first = f_test_runtime_create();
+  FormaTypeDefinitionID type;
+  FormaHandle          *handle;
+  NexusPath             path;
+  NexusPath             copy_path;
+  const char           *file  = f_test_path("runs.forma", &path);
+  const char           *copy  = f_test_path("runs_copy.forma", &copy_path);
+  uint32                index = 0U;
+  uint32                i;
+  uint32                shape;
+
+  F_TEST_OK(forma_parser_declarations_register(first.runtime, before));
+  type   = f_test_type(first.runtime, "Plain");
+  handle = forma_handle_create(first.runtime);
+
+  for (i = 0U; i < 1000U; i++) {
+    byte *record;
+
+    F_TEST_OK(forma_table_record_append(handle, type, &index));
+    record = (byte *)forma_table_record_edit(handle, type, index);
+    forma_field_number_set(record, f_test_field(first.runtime, type, "a"), (real64)i);
+    forma_field_number_set(record, f_test_field(first.runtime, type, "b"), (real64)i + 0.5);
+    forma_field_number_set(record, f_test_field(first.runtime, type, "c"), (real64)i + 0.25);
+    forma_field_number_set(record, f_test_field(first.runtime, type, "d"), (real64)(i % 200U));
+    forma_field_number_set(record, f_test_field(first.runtime, type, "e"), (real64)i * 3.0);
+    ((uint16 *)(void *)(record + f_test_field(first.runtime, type, "f").offset))[2] = (uint16)i;
+  }
+
+  for (i = 0U; i < 1000U; i += 3U) {
+    F_TEST_OK(forma_table_record_remove(handle, type, i));
+  }
+
+  F_TEST_OK(forma_handle_save_as(handle, file));
+
+  /* A compacted copy of an unchanged plain table takes it segment by segment. */
+  {
+    FormaHandle *saved = NULL;
+
+    F_TEST_OK(forma_handle_open(first.runtime, file, NULL, &saved));
+    F_TEST_OK(forma_handle_save_as(saved, copy));
+    forma_handle_destroy(saved);
+  }
+
+  forma_handle_destroy(handle);
+
+  for (shape = 0U; shape < 4U; shape++) {
+    FTestRuntime later = f_test_runtime_create();
+    boolean      has_c = (boolean)(shape != 1U);
+
+    F_TEST_OK(forma_parser_declarations_register(later.runtime, after[shape]));
+    type = f_test_type(later.runtime, "Plain");
+    F_TEST_OK(forma_handle_open(later.runtime, copy, NULL, &handle));
+    F_TEST_REQUIRE(forma_handle_data_loss_get(handle) == (boolean)!has_c);
+    F_TEST_REQUIRE(forma_table_slot_count_get(handle, type) == 1000U);
+    F_TEST_REQUIRE(forma_table_record_count_get(handle, type) == 666U);
+
+    for (i = 0U; i < 1000U; i++) {
+      const byte *record = (const byte *)forma_table_record_get(handle, type, i);
+
+      F_TEST_REQUIRE((record == NULL) == (i % 3U == 0U));
+      if (record == NULL) {
+        continue;
+      }
+
+      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "a")) == (real64)i);
+      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "b")) == (real64)i + 0.5);
+      F_TEST_REQUIRE(!has_c || forma_field_number_get(record, f_test_field(later.runtime, type, "c")) == (real64)i + 0.25);
+      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "d")) == (real64)(i % 200U));
+      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "e")) == (real64)i * 3.0);
+      F_TEST_REQUIRE(((const uint16 *)(const void *)(record + f_test_field(later.runtime, type, "f").offset))[2] == (uint16)i);
+      F_TEST_REQUIRE(shape != 0U || forma_field_number_get(record, f_test_field(later.runtime, type, "extra")) == 5.0);
+    }
+
+    F_TEST_OK(forma_verify_handle(handle));
+    forma_handle_destroy(handle);
+    f_test_runtime_destroy(later);
+  }
+
+  f_test_runtime_destroy(first);
+}
+
 int main(void) {
   FTestSchema before   = f_test_schema_create(f_test_before);
   FTestSchema wider    = f_test_schema_create(f_test_wider);
@@ -218,6 +310,8 @@ int main(void) {
   f_test_runtime_destroy(before.test);
   f_test_runtime_destroy(wider.test);
   f_test_runtime_destroy(narrower.test);
+
+  f_test_runs();
 
   return f_test_failures == 0 ? 0 : 1;
 }

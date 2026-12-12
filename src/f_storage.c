@@ -204,7 +204,12 @@ void forma_storage_dirty_mark(FormaHandle *handle, uint64 offset, uint64 size) {
 }
 
 FormaTable *forma_storage_table_find(const FormaHandle *handle, FormaTypeDefinitionID type) {
-  if (type >= nexus_data_slabbed_list_length_get(handle->runtime->type_definitions)) {
+  /* Only a base type has a table, so the usual case needs no look at the type. */
+  if (type < handle->tables_capacity && handle->tables[type] != NULL) {
+    return handle->tables[type];
+  }
+
+  if (type >= handle->runtime->types_count) {
     return NULL;
   }
 
@@ -312,22 +317,6 @@ NexusError *forma_storage_table_reserve(FormaHandle *handle, FormaTable *table, 
   }
 
   return NEXUS_PROGRAM_ERROR_SUCCESS();
-}
-
-byte *forma_storage_table_slot(const FormaTable *table, uint32 slot, uint32 *out_segment, uint32 *out_local) {
-  uint32 segment = 31U - nexus_bits_uint32_leading_zeros((slot >> table->shift) + 1U);
-  uint32 local   = slot - (((1U << segment) - 1U) << table->shift);
-
-  *out_segment = segment;
-  *out_local   = local;
-
-  return table->segments[segment] + ((uint_large)local * table->stride);
-}
-
-uint64 *forma_storage_table_live_bits(const FormaTable *table, uint32 segment) {
-  uint64 capacity = (uint64)1U << (table->shift + segment);
-
-  return (uint64 *)(void *)(table->segments[segment] + (uint_large)((capacity * table->stride + 7U) & ~(uint64)7U));
 }
 
 boolean forma_storage_heap_range_is(const FormaHandle *handle, uint64 offset, uint64 size) {

@@ -97,6 +97,22 @@ static FormaRuntimeTypeDefinition *f_runtime_publish(FormaRuntime *runtime, cons
   id         = (FormaTypeDefinitionID)nexus_data_slabbed_list_length_get(runtime->type_definitions);
   definition = (FormaRuntimeTypeDefinition *)nexus_data_slabbed_list_append_uninitialized(runtime->type_definitions);
 
+  if (runtime->types_count == runtime->types_capacity) {
+    const FormaRuntimeTypeDefinition **grown;
+
+    runtime->types_capacity = runtime->types_capacity == 0U ? 64U : runtime->types_capacity * 2U;
+    grown                   = (const FormaRuntimeTypeDefinition **)nexus_memory_allocate(runtime->types_capacity * NEXUS_SIZEOF(*grown));
+
+    if (runtime->types_count > 0U) {
+      nexus_memory_bytes_copy((const void *)runtime->types, (void *)grown, runtime->types_count * NEXUS_SIZEOF(*grown));
+      nexus_memory_deallocate((void *)runtime->types);
+    }
+
+    runtime->types = grown;
+  }
+
+  runtime->types[runtime->types_count++] = definition;
+
   nexus_memory_bytes_clear(definition, NEXUS_SIZEOF(*definition));
   definition->definition_name = f_runtime_string_copy(definition_name);
   definition->definition_kind = kind;
@@ -608,6 +624,7 @@ void forma_runtime_destroy(FormaRuntime *runtime) {
 
   nexus_data_hashmap_destroy(runtime->type_names);
   nexus_data_slabbed_list_destroy(runtime->type_definitions);
+  nexus_memory_deallocate((void *)runtime->types);
 
   if (runtime->echo != NULL) {
     echo_context_destroy(runtime->log_context);
@@ -615,10 +632,6 @@ void forma_runtime_destroy(FormaRuntime *runtime) {
   }
 
   nexus_memory_deallocate(runtime);
-}
-
-const FormaRuntimeTypeDefinition *forma_runtime_type_get(const FormaRuntime *runtime, FormaTypeDefinitionID definition_id) {
-  return (const FormaRuntimeTypeDefinition *)nexus_data_slabbed_list_at_const(runtime->type_definitions, definition_id);
 }
 
 NexusError *forma_runtime_type_definition_register_opaque(FormaRuntime *runtime, const FormaOpaqueDescriptor *descriptor,

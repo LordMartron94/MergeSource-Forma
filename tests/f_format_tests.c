@@ -119,6 +119,69 @@ static void f_test_values(FormaRuntime *runtime) {
   forma_handle_destroy(handle);
 }
 
+/*
+Whole numbers take a shorter road than other reals when written, and text is gathered in chunks,
+so the edges of both are pinned: the spelling each number gets, and a text far larger than a chunk.
+*/
+static void f_test_numbers(FormaRuntime *runtime) {
+  static const real64      values[] = {0.0, -0.0, 1.0, -1.0, 999999999.0, -999999999.0, 1000000000.0, -1000000000.0, 0.5, 16777216.0};
+  static const char *const spelled  = ".all = {0, -0, 1, -1, 999999999, -999999999, 1000000000, -1000000000, 0.5, 16777216}";
+  NexusStringBuilder       builder;
+  FormaHandle             *handle;
+  FormaHandle             *read = NULL;
+  FormaTypeDefinitionID    numbers;
+  byte                    *record;
+  char                    *words;
+  uint32                   offset;
+  uint32                   index = 0U;
+  uint32                   i;
+  uint32                   j;
+  const char              *text;
+
+  F_TEST_OK(forma_parser_declarations_register(runtime, "struct Numbers { double all[10]; char *words; };"));
+  numbers = f_test_type(runtime, "Numbers");
+  handle  = forma_handle_create(runtime);
+  words   = (char *)nexus_memory_allocate(20001U);
+
+  for (i = 0U; i < 20000U; i++) {
+    words[i] = (char)('a' + (i % 26U));
+  }
+
+  words[20000] = '\0';
+
+  for (i = 0U; i < 300U; i++) {
+    F_TEST_OK(forma_table_record_append(handle, numbers, &index));
+    record = (byte *)forma_table_record_edit(handle, numbers, index);
+    offset = f_test_field(runtime, numbers, "all").offset;
+    nexus_memory_bytes_copy(values, record + offset, NEXUS_SIZEOF(values));
+    offset = f_test_field(runtime, numbers, "words").offset;
+    F_TEST_OK(forma_string_set(handle, (FormaText *)(void *)(record + offset), i == 150U ? words : "w"));
+  }
+
+  text = f_test_write(handle, &builder);
+  F_TEST_REQUIRE(nexus_strings_string_find(text, spelled) != NULL);
+  F_TEST_OK(forma_format_read(runtime, text, &read));
+
+  if (read != NULL) {
+    offset = f_test_field(runtime, numbers, "all").offset;
+
+    for (j = 0U; j < 300U; j++) {
+      const byte *read_record = (const byte *)forma_table_record_get(read, numbers, j);
+
+      F_TEST_REQUIRE(read_record != NULL && nexus_memory_bytes_equal(read_record + offset, values, NEXUS_SIZEOF(values)));
+    }
+
+    record = (byte *)forma_table_record_edit(read, numbers, 150U);
+    offset = f_test_field(runtime, numbers, "words").offset;
+    F_TEST_REQUIRE(nexus_strings_string_equals(forma_string_get(read, *(const FormaText *)(const void *)(record + offset)), words));
+    forma_handle_destroy(read);
+  }
+
+  nexus_memory_deallocate(words);
+  nexus_strings_string_builder_destroy(&builder);
+  forma_handle_destroy(handle);
+}
+
 /* Each mistake fails with its code and a line number, and gives no document. */
 static void f_test_errors(FormaRuntime *runtime) {
   static const char *const declarations = "struct Bounded { int32_t n FORMA_RANGE(1, 10); char *s; };\n";
@@ -171,6 +234,7 @@ int main(void) {
 
   f_test_round_trip(test.runtime, &world);
   f_test_values(test.runtime);
+  f_test_numbers(test.runtime);
   f_test_errors(test.runtime);
 
   f_test_runtime_destroy(test);

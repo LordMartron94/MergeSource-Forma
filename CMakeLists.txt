@@ -14,6 +14,23 @@ target_link_libraries(forma
 add_executable(forma_codegen tools/forma_codegen.c)
 target_link_libraries(forma_codegen PRIVATE MergeSource::Options Forma::Forma)
 
+add_executable(forma_benchmark EXCLUDE_FROM_ALL benchmarks/f_benchmark.c)
+target_link_libraries(forma_benchmark PRIVATE MergeSource::Options Forma::Forma)
+
+# Marshal is not part of the workspace: give its source directory to build the same workload against it.
+set(FORMA_MARSHAL_DIRECTORY "" CACHE PATH "Marshal sources, to benchmark Forma against it")
+if(FORMA_MARSHAL_DIRECTORY)
+    file(GLOB forma_marshal_sources "${FORMA_MARSHAL_DIRECTORY}/marshal_*.c" "${FORMA_MARSHAL_DIRECTORY}/f_*.c")
+    list(FILTER forma_marshal_sources EXCLUDE REGEX "/(marshal_test[^/]*|f_mem_debug[^/]*)[.]c$")
+    add_library(forma_marshal STATIC EXCLUDE_FROM_ALL ${forma_marshal_sources})
+    target_include_directories(forma_marshal PUBLIC "${FORMA_MARSHAL_DIRECTORY}")
+    set_target_properties(forma_marshal PROPERTIES C_STANDARD 99 C_EXTENSIONS ON)
+    target_compile_options(forma_marshal PRIVATE -w)
+    add_executable(forma_marshal_benchmark EXCLUDE_FROM_ALL benchmarks/f_marshal_benchmark.c)
+    set_target_properties(forma_marshal_benchmark PROPERTIES C_STANDARD 99 C_EXTENSIONS ON)
+    target_link_libraries(forma_marshal_benchmark PRIVATE forma_marshal m)
+endif()
+
 if(BUILD_TESTING)
     foreach(forma_test handle evolution journal format parser fuzz)
         set(forma_test_target "forma_${forma_test}_tests")
