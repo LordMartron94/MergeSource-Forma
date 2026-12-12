@@ -145,7 +145,8 @@ boolean forma_transform_types_match(const FormaRuntime *first, FormaTypeDefiniti
 typedef struct FormaTransformStep {
   uint32                source_offset;
   uint32                offset;
-  uint32                size; /* bytes that mean the same in both, or 0 to convert the field */
+  uint32                size;     /* bytes that mean the same in both, or 0 to convert the field */
+  boolean               releases; /* the field already holds a default text or list to give back */
   FormaTypeDefinitionID source_type;
   FormaTypeDefinitionID type;
 } FormaTransformStep;
@@ -153,30 +154,45 @@ typedef struct FormaTransformStep {
 /* The steps between one pair of struct types, worked out once per copy rather than once per record. */
 typedef struct FormaTransformPlan {
   FormaTransformStep   *steps;
+  const FormaRuntime   *source_runtime; /* type IDs of two registries overlap */
   uint16                steps_count;
   FormaTypeDefinitionID source_type;
   FormaTypeDefinitionID type;
   boolean               drops; /* a source field has nowhere to go */
 } FormaTransformPlan;
 
+/*
+Records on their way from one document into another, or, when source and destination are one, from
+an older definition of their type to the program's. There texts and lists stay where they are.
+*/
 typedef struct FormaTransformCopy {
-  const FormaHandle *source;
-  FormaHandle       *destination;
-  NexusDataList     *plans; /* FormaTransformPlan */
-  boolean            data_loss;
+  const FormaHandle  *source;
+  const FormaRuntime *source_runtime; /* describes the records being read */
+  FormaHandle        *destination;
+  NexusDataList      *plans; /* FormaTransformPlan */
+
+  uint64    *claimed; /* one bit per heap unit: list blocks already followed; in place only */
+  uint_large claimed_words;
+
+  boolean data_loss;
 } FormaTransformCopy;
 
-/* TRUE when a value's bytes mean the same in both documents and name no text or list, so they can be taken as they are. */
+static boolean f_transform_is_in_place(const FormaTransformCopy *copy) {
+  return (boolean)(copy->source == copy->destination);
+}
+
+/* TRUE when a value's bytes mean the same in both and can be taken as they are. */
 static boolean f_transform_bytes_are_same(const FormaTransformCopy *copy, FormaTypeDefinitionID from_type, FormaTypeDefinitionID to_type) {
   const FormaRuntime *runtime = copy->destination->runtime;
 
-  return (boolean)(!forma_runtime_type_get(runtime, forma_runtime_type_get(runtime, to_type)->base)->holds_storage &&
-                   forma_transform_types_match(copy->source->runtime, from_type, runtime, to_type));
+  /* Into another document, a text or list has to be copied with what it names. */
+  return (boolean)((f_transform_is_in_place(copy) || !forma_runtime_type_get(runtime, forma_runtime_type_get(runtime, to_type)->base)->holds_storage) &&
+                   forma_transform_types_match(copy->source_runtime, from_type, runtime, to_type));
 }
 
 /* Returns by value: working out a plan for a nested struct may move the list. */
 static FormaTransformPlan f_transform_plan_get(FormaTransformCopy *copy, FormaTypeDefinitionID source_type, FormaTypeDefinitionID type) {
-  const FormaRuntimeTypeDefinition *from   = forma_runtime_type_get(copy->source->runtime, source_type);
+  const FormaRuntimeTypeDefinition *from   = forma_runtime_type_get(copy->source_runtime, source_type);
   const FormaRuntimeTypeDefinition *target = forma_runtime_type_get(copy->destination->runtime, type);
   const FormaTransformPlan         *plans  = (const FormaTransformPlan *)nexus_data_list_data_get(copy->plans);
   FormaTransformPlan                plan;
@@ -188,14 +204,15 @@ static FormaTransformPlan f_transform_plan_get(FormaTransformCopy *copy, FormaTy
   uint32                            j;
 
   for (i = 0U; i < nexus_data_list_length_get(copy->plans); i++) {
-    if (plans[i].source_type == source_type && plans[i].type == type) {
+    if (plans[i].source_runtime == copy->source_runtime && plans[i].source_type == source_type && plans[i].type == type) {
       return plans[i];
     }
   }
 
-  plan.source_type = source_type;
-  plan.type        = type;
-  plan.steps_count = 0U;
+  plan.source_runtime = copy->source_runtime;
+  plan.source_type    = source_type;
+  plan.type           = type;
+  plan.steps_count    = 0U;
   plan.steps       = (FormaTransformStep *)nexus_memory_allocate((target->info.t_struct.ordered_fields_count + 1U) * NEXUS_SIZEOF(*plan.steps));
 
   for (i = 0U; i < target->info.t_struct.ordered_fields_count; i++) {
@@ -213,10 +230,14 @@ static FormaTransformPlan f_transform_plan_get(FormaTransformCopy *copy, FormaTy
         step.type          = target->info.t_struct.ordered_fields[i].type_definition_id;
         step.size =
             f_transform_bytes_are_same(copy, step.source_type, step.type) ? forma_runtime_type_get(copy->destination->runtime, step.type)->size : 0U;
+        step.releases = (boolean)(step.size > 0U && forma_runtime_type_get(copy->destination->runtime,
+                                                                           forma_runtime_type_get(copy->destination->runtime, step.type)->base)
+                                                        ->holds_storage);
         matched++;
 
         /* Neighbours in both, the same distance apart, are one copy: only padding lies between. */
-        if (follows && step.size > 0U && plan.steps[plan.steps_count - 1U].size > 0U &&
+        if (follows && step.size > 0U && !step.releases && plan.steps[plan.steps_count - 1U].size > 0U &&
+            !plan.steps[plan.steps_count - 1U].releases &&
             step.source_offset - plan.steps[plan.steps_count - 1U].source_offset == step.offset - plan.steps[plan.steps_count - 1U].offset) {
           plan.steps[plan.steps_count - 1U].size = step.offset + step.size - plan.steps[plan.steps_count - 1U].offset;
         } else {
@@ -250,7 +271,7 @@ static void f_transform_number_convert(FormaTransformCopy *copy, FormaTypeDefini
   uint32                            i;
   uint32                            j;
 
-  from   = forma_runtime_type_get(copy->source->runtime, forma_runtime_type_get(copy->source->runtime, source_type)->base);
+  from   = forma_runtime_type_get(copy->source_runtime, forma_runtime_type_get(copy->source_runtime, source_type)->base);
   target = forma_runtime_type_get(copy->destination->runtime, forma_runtime_type_get(copy->destination->runtime, destination_type)->base);
 
   from_field.representation = (uint16)from->representation;
@@ -387,7 +408,11 @@ static NexusError *f_transform_plan_apply(FormaTransformCopy *copy, const FormaT
     const FormaTransformStep *step = plan->steps + i;
 
     if (step->size > 0U) {
-      nexus_memory_bytes_copy(source_value + step->source_offset, destination_value + step->offset, step->size);
+      if (step->releases) {
+        forma_storage_value_release(copy->destination, step->type, destination_value + step->offset);
+      }
+
+      nexus_memory_bytes_move(source_value + step->source_offset, destination_value + step->offset, step->size);
     } else {
       error =
           f_transform_value_convert(copy, step->source_type, source_value + step->source_offset, step->type, destination_value + step->offset, depth);
@@ -401,9 +426,87 @@ static NexusError *f_transform_plan_apply(FormaTransformCopy *copy, const FormaT
   return error;
 }
 
+/* Marks a source block as followed; FALSE when it already was, which no sound document shows. */
+static boolean f_transform_block_claim(FormaTransformCopy *copy, uint64 block) {
+  uint64 bit = (uint64)1U << (block % 64U);
+
+  if (block / 64U >= copy->claimed_words || (copy->claimed[block / 64U] & bit) != 0U) {
+    return FALSE;
+  }
+
+  copy->claimed[block / 64U] |= bit;
+
+  return TRUE;
+}
+
+/* Makes a new list of the source's elements, each converted into a default of the destination's element. */
+static NexusError *f_transform_list_convert(FormaTransformCopy *copy, const FormaRuntimeTypeDefinition *from, FormaList from_list,
+                                            const FormaRuntimeTypeDefinition *target, FormaTypeDefinitionID destination_type, FormaList *to_list,
+                                            uint32 depth) {
+  FormaHandle                      *destination  = copy->destination;
+  FormaTypeDefinitionID             from_element = from->info.list.element;
+  FormaTypeDefinitionID             to_element   = target->info.list.element;
+  const FormaRuntimeTypeDefinition *element;
+  const byte                       *from_data;
+  byte                             *to_data;
+  NexusError                       *error;
+  uint64                            capacity;
+  uint64                            block;
+  uint32                            from_size;
+  uint32                            i;
+  boolean                           defaults;
+
+  forma_storage_value_release(destination, destination_type, (byte *)to_list);
+
+  if (from_list.count == 0U) {
+    return NEXUS_PROGRAM_ERROR_SUCCESS();
+  }
+
+  element   = forma_runtime_type_get(destination->runtime, to_element);
+  from_size = forma_runtime_type_get(copy->source_runtime, from_element)->size;
+  from_data = forma_storage_block_get(copy->source, from_list._block, &capacity);
+
+  if (from_data == NULL || from_list.count > capacity / from_size ||
+      (f_transform_is_in_place(copy) && !f_transform_block_claim(copy, from_list._block))) {
+    copy->data_loss = TRUE;
+
+    return NEXUS_PROGRAM_ERROR_SUCCESS();
+  }
+
+  error = forma_storage_block_allocate(destination, (uint64)from_list.count * element->size, &block, &to_data);
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  to_list->_block = block;
+  to_list->count  = from_list.count;
+
+  if (f_transform_bytes_are_same(copy, from_element, to_element)) {
+    nexus_memory_bytes_move(from_data, to_data, (uint_large)from_list.count * element->size);
+
+    return error;
+  }
+
+  defaults = (boolean)(element->template_bytes != NULL || element->text_defaults_count > 0U);
+
+  for (i = 0U; i < from_list.count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
+    byte *target_value = to_data + ((uint_large)i * element->size);
+
+    if (defaults) {
+      error = forma_storage_value_initialize(destination, to_element, target_value);
+    }
+
+    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+      error = f_transform_value_convert(copy, from_element, from_data + ((uint_large)i * from_size), to_element, target_value, depth + 1U);
+    }
+  }
+
+  return error;
+}
+
 static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaTypeDefinitionID source_type, const byte *source_value,
                                              FormaTypeDefinitionID destination_type, byte *destination_value, uint32 depth) {
-  const FormaRuntime               *source_runtime      = copy->source->runtime;
+  const FormaRuntime               *source_runtime      = copy->source_runtime;
   const FormaRuntime               *destination_runtime = copy->destination->runtime;
   const FormaRuntimeTypeDefinition *from;
   const FormaRuntimeTypeDefinition *target;
@@ -422,7 +525,7 @@ static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaType
                                          target->definition_name);
     }
 
-    nexus_memory_bytes_copy(source_value, destination_value, target->size);
+    nexus_memory_bytes_move(source_value, destination_value, target->size);
 
     return error;
   }
@@ -467,7 +570,16 @@ static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaType
 
   switch (target->representation) {
   case FFR_TEXT: {
-    const char *text = forma_string_get(copy->source, *(const FormaText *)(const void *)source_value);
+    const char *text;
+
+    if (f_transform_is_in_place(copy)) {
+      forma_storage_value_release(copy->destination, destination_type, destination_value);
+      nexus_memory_bytes_move(source_value, destination_value, NEXUS_SIZEOF(FormaText));
+
+      return error;
+    }
+
+    text = forma_string_get(copy->source, *(const FormaText *)(const void *)source_value);
 
     if (text == NULL) {
       copy->data_loss = TRUE;
@@ -486,15 +598,23 @@ static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaType
     uint32 variant = *(const uint32 *)(const void *)source_value;
 
     for (i = 0U; variant < from->info.t_struct.ordered_fields_count && i < target->info.t_struct.ordered_fields_count; i++) {
-      if (nexus_strings_string_equals(from->info.t_struct.ordered_fields[variant].name, target->info.t_struct.ordered_fields[i].name)) {
-        error = forma_union_select(copy->destination, destination_type, destination_value, i);
+      FormaTypeDefinitionID chosen  = target->info.t_struct.ordered_fields[i].type_definition_id;
+      byte                 *payload = destination_value + target->info.t_struct.offsets[i];
 
-        return error->code != GLOBAL_NEXUS_ERROR_SUCCESS
-                   ? error
-                   : f_transform_value_convert(
-                         copy, from->info.t_struct.ordered_fields[variant].type_definition_id, source_value + from->info.t_struct.offsets[variant],
-                         target->info.t_struct.ordered_fields[i].type_definition_id, destination_value + target->info.t_struct.offsets[i], depth);
+      if (!nexus_strings_string_equals(from->info.t_struct.ordered_fields[variant].name, target->info.t_struct.ordered_fields[i].name)) {
+        continue;
       }
+
+      forma_storage_value_release(copy->destination, destination_type, destination_value);
+      nexus_memory_bytes_clear(destination_value, target->size);
+      *(uint32 *)(void *)destination_value = i;
+
+      error = forma_storage_value_initialize(copy->destination, chosen, payload);
+
+      return error->code != GLOBAL_NEXUS_ERROR_SUCCESS
+                 ? error
+                 : f_transform_value_convert(copy, from->info.t_struct.ordered_fields[variant].type_definition_id,
+                                             source_value + from->info.t_struct.offsets[variant], chosen, payload, depth);
     }
 
     copy->data_loss = TRUE;
@@ -520,57 +640,34 @@ static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaType
     return error;
   }
   case FFR_LIST: {
-    const FormaList      *from_list    = (const FormaList *)(const void *)source_value;
-    FormaList            *to_list      = (FormaList *)(void *)destination_value;
-    FormaTypeDefinitionID from_element = from->info.list.element;
-    FormaTypeDefinitionID to_element   = target->info.list.element;
-    const byte           *from_data;
-    byte                 *to_data;
-    uint32                from_size;
-    uint32                to_size;
+    /* Read once: in a damaged document, new room can lie over the list being read. */
+    FormaList  from_list = *(const FormaList *)(const void *)source_value;
+    FormaList *to_list   = (FormaList *)(void *)destination_value;
 
-    if (from_list->count == 0U) {
-      return forma_list_resize(copy->destination, destination_type, to_list, 0U);
+    /* Unchanged elements stay in their block, whatever they hold. */
+    if (f_transform_is_in_place(copy) && f_transform_bytes_are_same(copy, from->info.list.element, target->info.list.element)) {
+      forma_storage_value_release(copy->destination, destination_type, destination_value);
+      *to_list = from_list;
+
+      return error;
     }
 
-    from_data = (const byte *)forma_list_get(copy->source, source_type, *from_list);
+    return f_transform_list_convert(copy, from, from_list, target, destination_type, to_list, depth);
+  }
+  case FFR_REFERENCE: {
+    uint64 reference = from->size == 8U ? *(const uint64 *)(const void *)source_value : *(const uint32 *)(const void *)source_value;
 
-    if (from_data == NULL) {
+    if (!f_transform_names_match(source_runtime, from->info.reference.target, destination_runtime, target->info.reference.target) ||
+        (target->size == 4U && reference > UINT32_MAX_VAL)) {
       copy->data_loss = TRUE;
-
-      return error;
-    }
-
-    error = forma_list_resize(copy->destination, destination_type, to_list, from_list->count);
-    if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
-      return error;
-    }
-
-    to_data   = (byte *)forma_list_edit(copy->destination, destination_type, *to_list);
-    from_size = forma_runtime_type_get(source_runtime, from_element)->size;
-    to_size   = forma_runtime_type_get(destination_runtime, to_element)->size;
-
-    if (f_transform_bytes_are_same(copy, from_element, to_element)) {
-      nexus_memory_bytes_copy(from_data, to_data, (uint_large)from_list->count * to_size);
-
-      return error;
-    }
-
-    for (i = 0U; i < from_list->count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
-      error = f_transform_value_convert(copy, from_element, from_data + ((uint_large)i * from_size), to_element, to_data + ((uint_large)i * to_size),
-                                        depth + 1U);
+    } else if (target->size == 8U) {
+      *(uint64 *)(void *)destination_value = reference;
+    } else {
+      *(uint32 *)(void *)destination_value = (uint32)reference;
     }
 
     return error;
   }
-  case FFR_REFERENCE:
-    if (f_transform_names_match(source_runtime, from->info.reference.target, destination_runtime, target->info.reference.target)) {
-      *(FormaReference *)(void *)destination_value = *(const FormaReference *)(const void *)source_value;
-    } else {
-      copy->data_loss = TRUE;
-    }
-
-    return error;
   default:
     copy->data_loss = TRUE;
 
@@ -578,19 +675,83 @@ static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaType
   }
 }
 
-/* Copies one table into the destination, keeping every record at its index so links stay true. */
-static NexusError *f_transform_table_copy(FormaTransformCopy *copy, const FormaTable *source_table) {
-  const FormaHandle                *source      = copy->source;
+/* Fills an empty table, its segments reserved, with every record of another, each at its index. */
+static NexusError *f_transform_records_convert(FormaTransformCopy *copy, const FormaTable *source_table, FormaTypeDefinitionID source_type,
+                                               FormaTable *table) {
   FormaHandle                      *destination = copy->destination;
   const FormaRuntimeTypeDefinition *definition;
   FormaTransformPlan                plan;
-  FormaTable                       *table;
-  FormaTypeDefinitionID             type;
-  NexusError                       *error;
+  NexusError                       *error = NEXUS_PROGRAM_ERROR_SUCCESS();
   boolean                           defaults;
-  uint32                            slot;
+  FormaRecordIndex                  slot;
+  uint32                            i;
 
-  error = forma_schema_types_adopt(destination->runtime, source->runtime, source_table->type, &type);
+  table->slot_count = source_table->slot_count;
+
+  /* An unchanged table without texts or lists is taken segment by segment: its records, then their live bits. */
+  if (table->shift == source_table->shift && table->stride == source_table->stride &&
+      f_transform_bytes_are_same(copy, source_type, table->type)) {
+    for (i = 0U; i < table->segments_count && i < source_table->segments_count; i++) {
+      uint64 first = (((uint64)1U << i) - 1U) << table->shift;
+      uint64 used  = (uint64)1U << (table->shift + i);
+
+      /* Slots past the last one are zero already; leaving them alone keeps their pages unused. */
+      used = used < source_table->slot_count - first ? used : source_table->slot_count - first;
+
+      nexus_memory_bytes_copy(source_table->segments[i], table->segments[i], (uint_large)used * table->stride);
+      nexus_memory_bytes_copy(forma_storage_table_live_bits(source_table, i), forma_storage_table_live_bits(table, i),
+                              (uint_large)((used + 63U) / 64U) * NEXUS_SIZEOF(uint64));
+    }
+
+    table->record_count = source_table->record_count;
+  } else {
+    definition = forma_runtime_type_get(destination->runtime, table->type);
+    /* New segments are zero, so records without defaults need no initializing. */
+    defaults = (boolean)(definition->template_bytes != NULL || definition->text_defaults_count > 0U);
+    plan     = f_transform_plan_get(copy, forma_runtime_type_get(copy->source_runtime, source_type)->base, table->type);
+
+    for (slot = 0U; slot < source_table->slot_count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; slot++) {
+      const byte      *from;
+      byte            *target;
+      uint32           segment;
+      FormaRecordIndex local;
+
+      from = forma_storage_table_slot(source_table, slot, &segment, &local);
+
+      if ((forma_storage_table_live_bits(source_table, segment)[local / 64U] & ((uint64)1U << (local % 64U))) == 0U) {
+        continue;
+      }
+
+      target = forma_storage_table_slot(table, slot, &segment, &local);
+      forma_storage_table_live_bits(table, segment)[local / 64U] |= (uint64)1U << (local % 64U);
+      table->record_count++;
+
+      if (defaults) {
+        error = forma_storage_value_initialize(destination, table->type, target);
+      }
+
+      if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+        error = f_transform_plan_apply(copy, &plan, from, target, 0U);
+      }
+    }
+  }
+
+  /* Written straight into the segments, so their pages are marked here. */
+  for (i = 0U; i < table->segments_count && i < source_table->segments_count; i++) {
+    forma_storage_dirty_mark(destination, table->segment_offsets[i], forma_storage_table_segment_size_get(table, i));
+  }
+
+  return error;
+}
+
+/* Copies one table into another document, keeping every record at its index so links stay true. */
+static NexusError *f_transform_table_copy(FormaTransformCopy *copy, const FormaTable *source_table, FormaTypeDefinitionID source_type) {
+  FormaHandle          *destination = copy->destination;
+  FormaTable           *table;
+  FormaTypeDefinitionID type;
+  NexusError           *error;
+
+  error = forma_schema_types_adopt(destination->runtime, copy->source_runtime, source_type, &type);
   if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
     return error;
   }
@@ -607,66 +768,43 @@ static NexusError *f_transform_table_copy(FormaTransformCopy *copy, const FormaT
     return error;
   }
 
+  /* Two of the document's types that are one to the program now: the second has nowhere to go. */
+  if (table->slot_count != 0U) {
+    copy->data_loss = (boolean)(copy->data_loss || source_table->record_count > 0U);
+
+    return error;
+  }
+
   error = forma_storage_table_reserve(destination, table, source_table->slot_count);
   if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
     return error;
   }
 
-  table->slot_count = source_table->slot_count;
+  return f_transform_records_convert(copy, source_table, source_type, table);
+}
 
-  /* An unchanged table without texts or lists is taken segment by segment: its records, then their live bits. */
-  if (table->shift == source_table->shift && table->stride == source_table->stride &&
-      f_transform_bytes_are_same(copy, source_table->type, table->type)) {
-    uint32 i;
+static void f_transform_copy_initialize(FormaTransformCopy *copy, const FormaHandle *source, FormaHandle *destination) {
+  copy->source         = source;
+  copy->source_runtime = source->runtime;
+  copy->destination    = destination;
+  copy->plans          = nexus_data_list_create(NEXUS_SIZEOF(FormaTransformPlan), 4U);
+  copy->claimed        = NULL;
+  copy->claimed_words  = 0U;
+  copy->data_loss      = FALSE;
+}
 
-    for (i = 0U; i < table->segments_count && i < source_table->segments_count; i++) {
-      uint32 first = ((1U << i) - 1U) << table->shift;
-      uint32 used  = 1U << (table->shift + i);
+static void f_transform_copy_release(FormaTransformCopy *copy) {
+  uint_large i;
 
-      /* Slots past the last one are zero already; leaving them alone keeps their pages unused. */
-      used = used < source_table->slot_count - first ? used : source_table->slot_count - first;
-
-      nexus_memory_bytes_copy(source_table->segments[i], table->segments[i], (uint_large)used * table->stride);
-      nexus_memory_bytes_copy(forma_storage_table_live_bits(source_table, i), forma_storage_table_live_bits(table, i),
-                              (uint_large)((used + 63U) / 64U) * NEXUS_SIZEOF(uint64));
-    }
-
-    table->record_count = source_table->record_count;
-
-    return error;
+  for (i = 0U; i < nexus_data_list_length_get(copy->plans); i++) {
+    nexus_memory_deallocate(((const FormaTransformPlan *)nexus_data_list_data_get(copy->plans))[i].steps);
   }
 
-  definition = forma_runtime_type_get(destination->runtime, table->type);
-  /* New segments are zero, so records without defaults need no initializing. */
-  defaults = (boolean)(definition->template_bytes != NULL || definition->text_defaults_count > 0U);
-  plan     = f_transform_plan_get(copy, forma_runtime_type_get(source->runtime, source_table->type)->base, table->type);
+  nexus_data_list_destroy(copy->plans);
 
-  for (slot = 0U; slot < source_table->slot_count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; slot++) {
-    const byte *from;
-    byte       *target;
-    uint32      segment;
-    uint32      local;
-
-    from = forma_storage_table_slot(source_table, slot, &segment, &local);
-
-    if ((forma_storage_table_live_bits(source_table, segment)[local / 64U] & ((uint64)1U << (local % 64U))) == 0U) {
-      continue;
-    }
-
-    target = forma_storage_table_slot(table, slot, &segment, &local);
-    forma_storage_table_live_bits(table, segment)[local / 64U] |= (uint64)1U << (local % 64U);
-    table->record_count++;
-
-    if (defaults) {
-      error = forma_storage_value_initialize(destination, table->type, target);
-    }
-
-    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-      error = f_transform_plan_apply(copy, &plan, from, target, 0U);
-    }
+  if (copy->claimed != NULL) {
+    forma_storage_bits_destroy(copy->claimed, copy->claimed_words);
   }
-
-  return error;
 }
 
 NexusError *forma_transform_document_copy(const FormaHandle *source, FormaHandle *destination, boolean *out_data_loss) {
@@ -674,14 +812,16 @@ NexusError *forma_transform_document_copy(const FormaHandle *source, FormaHandle
   NexusError        *error = NEXUS_PROGRAM_ERROR_SUCCESS();
   uint32             i;
 
-  copy.source      = source;
-  copy.destination = destination;
-  copy.data_loss   = FALSE;
-  copy.plans       = nexus_data_list_create(NEXUS_SIZEOF(FormaTransformPlan), 4U);
+  f_transform_copy_initialize(&copy, source, destination);
 
   for (i = 0U; i < source->tables_capacity && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
     if (source->tables[i] != NULL) {
-      error = f_transform_table_copy(&copy, source->tables[i]);
+      copy.source_runtime = source->runtime;
+      error               = f_transform_table_copy(&copy, source->tables[i], source->tables[i]->type);
+    } else if (source->stored_tables != NULL && source->stored_tables[i] != NULL) {
+      /* Not converted yet: it goes straight from the document's definition into the destination. */
+      copy.source_runtime = source->stored_runtime;
+      error               = f_transform_table_copy(&copy, source->stored_tables[i], source->stored_tables[i]->stored_type);
     }
   }
 
@@ -697,12 +837,38 @@ NexusError *forma_transform_document_copy(const FormaHandle *source, FormaHandle
     }
   }
 
-  for (i = 0U; i < nexus_data_list_length_get(copy.plans); i++) {
-    nexus_memory_deallocate(((const FormaTransformPlan *)nexus_data_list_data_get(copy.plans))[i].steps);
+  *out_data_loss = copy.data_loss;
+  f_transform_copy_release(&copy);
+
+  return error;
+}
+
+NexusError *forma_transform_table_convert(FormaHandle *handle, const FormaTable *stored, FormaTable **out_table, boolean *out_data_loss) {
+  FormaTransformCopy copy;
+  FormaTable        *table;
+  NexusError        *error;
+
+  f_transform_copy_initialize(&copy, handle, handle);
+  copy.source_runtime = handle->stored_runtime;
+  copy.claimed_words  = (uint_large)((handle->image_size / F_HEAP_UNIT / 64U) + 1U);
+  copy.claimed        = forma_storage_bits_create(copy.claimed_words);
+  table               = forma_storage_table_create(handle, stored->type);
+
+  error = forma_storage_table_reserve(handle, table, stored->slot_count);
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+    error = f_transform_records_convert(&copy, stored, stored->stored_type, table);
   }
 
-  nexus_data_list_destroy(copy.plans);
+  *out_table     = NULL;
   *out_data_loss = copy.data_loss;
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+    *out_table = table;
+  } else {
+    forma_storage_table_discard(handle, table);
+  }
+
+  f_transform_copy_release(&copy);
 
   return error;
 }
@@ -742,7 +908,11 @@ static uint32 f_transform_number_size_get(FormaRepresentation representation) {
     return sizes[representation];
   }
 
-  return representation == FFR_ENUM || representation == FFR_REFERENCE ? 4U : 0U;
+  if (representation == FFR_REFERENCE) {
+    return (uint32)NEXUS_SIZEOF(FormaReference);
+  }
+
+  return representation == FFR_ENUM ? 4U : 0U;
 }
 
 NexusError *forma_transform_create(FormaRuntime *runtime, FormaTypeDefinitionID type, const FormaBinding *bindings, uint16 bindings_count,
@@ -799,7 +969,8 @@ NexusError *forma_transform_create(FormaRuntime *runtime, FormaTypeDefinitionID 
     if (member_size != 0U && f_transform_number_size_get(field) != 0U) {
       /* The same bytes mean the same number; booleans are normalized like any conversion. */
       boolean same = (boolean)(member_size == definition->size && !definition->is_boolean &&
-                               (member == field || (field == FFR_ENUM && member == FFR_INT32) || (field == FFR_REFERENCE && member == FFR_UINT32)));
+                               (member == field || (field == FFR_ENUM && member == FFR_INT32) ||
+                                (field == FFR_REFERENCE && member == (NEXUS_SIZEOF(FormaReference) == 8U ? FFR_UINT64 : FFR_UINT32))));
 
       operation->kind = same ? FTOK_COPY : FTOK_NUMBER;
     } else if (field == FFR_TEXT && member == FFR_TEXT) {
@@ -862,14 +1033,14 @@ void forma_transform_destroy(FormaTransform *transform) {
   }
 }
 
-NexusError *forma_transform_records_import(const FormaTransform *transform, FormaHandle *handle, const void *structs, uint32 count,
-                                           uint32 *out_first_index) {
-  const byte *source = (const byte *)structs;
-  FormaTable *table;
-  NexusError *error;
-  uint32      first;
-  uint32      i;
-  uint32      j;
+NexusError *forma_transform_records_import(const FormaTransform *transform, FormaHandle *handle, const void *structs, FormaRecordIndex count,
+                                           FormaRecordIndex *out_first_index) {
+  const byte      *source = (const byte *)structs;
+  FormaTable      *table;
+  NexusError      *error;
+  FormaRecordIndex first;
+  FormaRecordIndex i;
+  uint32           j;
 
   NEXUS_PROGRAM_PRECONDITION(transform != NULL, "transform must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
@@ -887,9 +1058,9 @@ NexusError *forma_transform_records_import(const FormaTransform *transform, Form
 
   for (i = 0U; i < count; i++) {
     const byte *member = source + ((uint_large)i * transform->struct_size);
-    byte       *record;
-    uint32      segment;
-    uint32      local;
+    byte            *record;
+    uint32           segment;
+    FormaRecordIndex local;
 
     record = forma_storage_table_slot(table, first + i, &segment, &local);
 
@@ -915,11 +1086,11 @@ NexusError *forma_transform_records_import(const FormaTransform *transform, Form
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-NexusError *forma_transform_records_export(const FormaTransform *transform, const FormaHandle *handle, uint32 first_index, uint32 count,
-                                           void *out_structs) {
-  byte  *target = (byte *)out_structs;
-  uint32 i;
-  uint32 j;
+NexusError *forma_transform_records_export(const FormaTransform *transform, const FormaHandle *handle, FormaRecordIndex first_index,
+                                           FormaRecordIndex count, void *out_structs) {
+  byte            *target = (byte *)out_structs;
+  FormaRecordIndex i;
+  uint32           j;
 
   NEXUS_PROGRAM_PRECONDITION(transform != NULL, "transform must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
@@ -931,7 +1102,8 @@ NexusError *forma_transform_records_export(const FormaTransform *transform, cons
     const byte *record = (const byte *)forma_table_record_get(handle, transform->type, first_index + i);
 
     if (record == NULL) {
-      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %u", first_index + i);
+      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %llu",
+                                         (unsigned long long)(first_index + i));
     }
 
     for (j = 0U; j < transform->operations_count; j++) {

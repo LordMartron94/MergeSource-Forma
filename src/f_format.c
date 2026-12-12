@@ -656,6 +656,14 @@ NexusError *forma_format_write(const FormaHandle *handle, NexusStringBuilder *bu
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(builder != NULL, "out must not be NULL");
 
+  /* The text holds every record in the program's types, so tables still stored otherwise are converted now. */
+  for (i = 0U; handle->stored_tables != NULL && i < handle->tables_capacity; i++) {
+    if (handle->stored_tables[i] != NULL && forma_storage_table_find(handle, (FormaTypeDefinitionID)i) == NULL) {
+      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "the records of '%s' could not be converted",
+                                         forma_runtime_type_get(handle->runtime, (FormaTypeDefinitionID)i)->definition_name);
+    }
+  }
+
   types = (FormaTypeDefinitionID *)nexus_memory_allocate((handle->tables_capacity + 1U) * NEXUS_SIZEOF(*types));
 
   for (i = 0U; i < handle->tables_capacity; i++) {
@@ -671,7 +679,7 @@ NexusError *forma_format_write(const FormaHandle *handle, NexusStringBuilder *bu
 
   for (i = 0U; i < handle->tables_capacity && out.error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
     const FormaTable *table = handle->tables[i];
-    uint32            slot;
+    FormaRecordIndex  slot;
 
     if (table == NULL) {
       continue;
@@ -764,20 +772,20 @@ static NexusError *f_format_string_read(FormaFormatReader *reader, const char **
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-static NexusError *f_format_index_read(FormaFormatReader *reader, uint32 *out_index) {
+static NexusError *f_format_index_read(FormaFormatReader *reader, FormaRecordIndex *out_index) {
   FormaToken token = forma_lexer_next(&reader->lexer);
   uint64     value = 0U;
   uint_large i;
 
-  for (i = 0U; i < token.length && token.start[i] >= '0' && token.start[i] <= '9' && value < INT32_MAX_VAL; i++) {
+  for (i = 0U; i < token.length && token.start[i] >= '0' && token.start[i] <= '9' && value < F_TABLE_SLOTS_MAX; i++) {
     value = (value * 10U) + (uint64)(token.start[i] - '0');
   }
 
-  if (token.kind != FTK_NUMBER || i != token.length || value >= INT32_MAX_VAL) {
+  if (token.kind != FTK_NUMBER || i != token.length || value >= F_TABLE_SLOTS_MAX) {
     return f_format_syntax_error(token, "a record index");
   }
 
-  *out_index = (uint32)value;
+  *out_index = (FormaRecordIndex)value;
 
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
@@ -874,19 +882,22 @@ static NexusError *f_format_value_read(FormaFormatReader *reader, FormaTypeDefin
   }
   case FFR_OPAQUE:
     return f_format_opaque_read(reader, definition, value);
-  case FFR_REFERENCE:
+  case FFR_REFERENCE: {
+    FormaRecordIndex index = 0U;
+
     if (f_format_take(reader, "null")) {
       *(FormaReference *)(void *)value = FORMA_REFERENCE_NULL;
 
       return error;
     }
 
-    error = f_format_index_read(reader, &i);
+    error = f_format_index_read(reader, &index);
     if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-      *(FormaReference *)(void *)value = forma_reference_make(i);
+      *(FormaReference *)(void *)value = forma_reference_make(index);
     }
 
     return error;
+  }
   case FFR_STRUCT: {
     uint32 next = 0U;
 
@@ -1034,7 +1045,7 @@ static NexusError *f_format_records_read(FormaFormatReader *reader) {
   NexusError           *error;
   FormaToken            token = forma_lexer_next(&reader->lexer);
   char                  name[F_NAME_LENGTH_MAX + 1U];
-  uint32                i;
+  FormaRecordIndex      i;
 
   if (token.kind != FTK_IDENTIFIER || !forma_lexer_token_copy(token, name, NEXUS_SIZEOF(name))) {
     return f_format_syntax_error(token, "a type name");
@@ -1060,9 +1071,9 @@ static NexusError *f_format_records_read(FormaFormatReader *reader) {
   listed = nexus_data_list_create(1U, 64U);
 
   while (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && !f_format_take(reader, "}")) {
-    uint32 index;
-    uint32 first;
-    byte   present = 0U;
+    FormaRecordIndex index;
+    FormaRecordIndex first;
+    byte             present = 0U;
 
     error = f_format_expect(reader, "[");
     if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
@@ -1080,7 +1091,8 @@ static NexusError *f_format_records_read(FormaFormatReader *reader) {
     if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && index >= table->slot_count) {
       /* A gap this wide is a mistake rather than removed records. */
       if (index - table->slot_count > 0x100000U) {
-        error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_SOURCE_VALUE_OUT_OF_RANGE, "line %u: record %u leaves too wide a gap", token.line, index);
+        error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_SOURCE_VALUE_OUT_OF_RANGE, "line %u: record %llu leaves too wide a gap", token.line,
+                                            (unsigned long long)index);
       } else {
         error = forma_table_slots_append(document, type, index - table->slot_count + 1U, &first);
 
@@ -1130,7 +1142,7 @@ static NexusError *f_format_body_read(FormaFormatReader *reader) {
     } else if (forma_lexer_token_is(token, "root")) {
       FormaTypeDefinitionID type = 0U;
       char                  name[F_NAME_LENGTH_MAX + 1U];
-      uint32                index = 0U;
+      FormaRecordIndex      index = 0U;
 
       token = forma_lexer_next(&reader->lexer);
 

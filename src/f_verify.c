@@ -4,29 +4,31 @@
 #include "./f_internal.h"
 
 typedef struct FormaVerifyWalk {
-  const FormaHandle *handle;
-  uint64            *claimed; /* one bit per heap unit */
+  const FormaHandle  *handle;
+  const FormaRuntime *runtime; /* whose types describe the table being walked: the program's, or the document's */
+  uint64             *claimed; /* one bit per heap unit */
+  uint_large          words;
 } FormaVerifyWalk;
 
 static NexusError *f_verify_fault(const FormaVerifyWalk *walk, FormaTypeDefinitionID type, const char *what) {
   return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "a value of '%s' %s",
-                                     forma_runtime_type_get(walk->handle->runtime, type)->definition_name, what);
+                                     forma_runtime_type_get(walk->runtime, type)->definition_name, what);
 }
 
-static uint64 *f_verify_claims_create(const FormaHandle *handle) {
-  uint_large words  = (uint_large)((handle->image_size / F_HEAP_UNIT / 64U) + 1U);
-  uint64    *claims = (uint64 *)nexus_memory_allocate(words * NEXUS_SIZEOF(*claims));
-
-  nexus_memory_bytes_clear(claims, words * NEXUS_SIZEOF(*claims));
-
-  return claims;
+static uint_large f_verify_claim_words_get(const FormaHandle *handle) {
+  return (uint_large)((handle->image_size / F_HEAP_UNIT / 64U) + 1U);
 }
 
 /* Takes a block's bit: FALSE when there is none to take, so each block has one owner. */
-static boolean f_verify_take(uint64 *bits, uint32 block, const FormaHandle *handle) {
-  uint64 bit = (uint64)1U << (block % 64U);
+static boolean f_verify_take(uint64 *bits, uint64 block, const FormaHandle *handle) {
+  uint64 bit;
 
-  if ((uint64)block >= handle->image_size / F_HEAP_UNIT || (bits[block / 64U] & bit) == 0U) {
+  if (block >= handle->image_size / F_HEAP_UNIT) {
+    return FALSE;
+  }
+
+  bit = (uint64)1U << (block % 64U);
+  if ((bits[block / 64U] & bit) == 0U) {
     return FALSE;
   }
 
@@ -35,13 +37,32 @@ static boolean f_verify_take(uint64 *bits, uint32 block, const FormaHandle *hand
   return TRUE;
 }
 
+/* The table a link leads into, its type named in the walk's own types. */
+static const FormaTable *f_verify_target_find(const FormaVerifyWalk *walk, FormaTypeDefinitionID target) {
+  return forma_storage_table_peek(walk->handle, walk->runtime == walk->handle->runtime ? target : walk->handle->stored_adopted[target]);
+}
+
+static boolean f_verify_slot_is_live(const FormaTable *table, FormaRecordIndex index) {
+  uint32           segment;
+  FormaRecordIndex local;
+
+  if (table == NULL || index >= table->slot_count) {
+    return FALSE;
+  }
+
+  (void)forma_storage_table_slot(table, index, &segment, &local);
+
+  return (boolean)((forma_storage_table_live_bits(table, segment)[local / 64U] & ((uint64)1U << (local % 64U))) != 0U);
+}
+
 /*
 Walks every heap segment's blocks, marking where the live and free ones start, then checks that
 what the allocator will use next agrees: the free lists and the unused end. A value or list may
 then only name a marked start, so nothing the allocator hands out can overlap a block in use.
 */
 static NexusError *f_verify_heap(const FormaHandle *handle, uint64 *live) {
-  uint64     *freed = f_verify_claims_create(handle);
+  uint_large  words = f_verify_claim_words_get(handle);
+  uint64     *freed = forma_storage_bits_create(words);
   NexusError *error = NEXUS_PROGRAM_ERROR_SUCCESS();
   uint32      size_class;
   uint32      i;
@@ -87,27 +108,33 @@ static NexusError *f_verify_heap(const FormaHandle *handle, uint64 *live) {
 
   /* Taking each listed block's bit rejects strangers, repeats and cycles alike. */
   for (size_class = 0U; size_class < F_HEAP_CLASSES && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; size_class++) {
-    uint32 block = handle->heap_free[size_class];
+    uint64 block = handle->heap_free[size_class];
 
     while (block != 0U) {
-      const uint32 *header = (const uint32 *)(const void *)forma_storage_pointer_get(handle, (uint64)block * F_HEAP_UNIT, 12U);
+      const uint32 *header;
 
-      if (!f_verify_take(freed, block, handle) || header == NULL || header[0] != size_class) {
+      if (!f_verify_take(freed, block, handle)) {
         error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "a list of free blocks is damaged");
         break;
       }
 
-      block = header[2];
+      header = (const uint32 *)(const void *)forma_storage_pointer_get(handle, block * F_HEAP_UNIT, F_HEAP_BLOCK_HEADER + 8U);
+      if (header == NULL || header[0] != size_class) {
+        error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "a list of free blocks is damaged");
+        break;
+      }
+
+      block = *(const uint64 *)(const void *)(header + 2);
     }
   }
 
-  nexus_memory_deallocate(freed);
+  forma_storage_bits_destroy(freed, words);
 
   return error;
 }
 
 static NexusError *f_verify_value(const FormaVerifyWalk *walk, FormaTypeDefinitionID type, const byte *value, uint32 depth) {
-  const FormaRuntime               *runtime = walk->handle->runtime;
+  const FormaRuntime               *runtime = walk->runtime;
   const FormaRuntimeTypeDefinition *own     = forma_runtime_type_get(runtime, type);
   const FormaRuntimeTypeDefinition *definition;
   NexusError                       *error = NEXUS_PROGRAM_ERROR_SUCCESS();
@@ -136,10 +163,10 @@ static NexusError *f_verify_value(const FormaVerifyWalk *walk, FormaTypeDefiniti
     return f_verify_fault(walk, type, "is none of the enum's values");
   }
   case FFR_REFERENCE: {
-    FormaReference    reference = *(const FormaReference *)(const void *)value;
-    const FormaTable *table     = forma_storage_table_find(walk->handle, definition->info.reference.target);
+    uint64            reference = definition->size == 8U ? *(const uint64 *)(const void *)value : *(const uint32 *)(const void *)value;
+    const FormaTable *table     = f_verify_target_find(walk, definition->info.reference.target);
 
-    if (reference == FORMA_REFERENCE_NULL || (table != NULL && forma_reference_index_get(reference) < table->slot_count)) {
+    if (reference == FORMA_REFERENCE_NULL || (table != NULL && reference - 1U < table->slot_count)) {
       return error;
     }
 
@@ -148,7 +175,7 @@ static NexusError *f_verify_value(const FormaVerifyWalk *walk, FormaTypeDefiniti
   case FFR_TEXT: {
     const FormaText *text = (const FormaText *)(const void *)value;
     const byte      *data;
-    uint32           capacity;
+    uint64           capacity;
 
     if (text->_block == 0U) {
       return text->length == 0U ? error : f_verify_fault(walk, type, "has a length but no text");
@@ -167,7 +194,7 @@ static NexusError *f_verify_value(const FormaVerifyWalk *walk, FormaTypeDefiniti
     FormaTypeDefinitionID             element = definition->info.list.element;
     const FormaRuntimeTypeDefinition *element_definition;
     const byte                       *data;
-    uint32                            capacity;
+    uint64                            capacity;
 
     if (list->_block == 0U) {
       return list->count == 0U ? error : f_verify_fault(walk, type, "has a count but no elements");
@@ -232,11 +259,11 @@ static NexusError *f_verify_value(const FormaVerifyWalk *walk, FormaTypeDefiniti
   }
 }
 
-static NexusError *f_verify_table(const FormaVerifyWalk *walk, const FormaTable *table) {
-  const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(walk->handle->runtime, table->type);
+static NexusError *f_verify_table(const FormaVerifyWalk *walk, const FormaTable *table, FormaTypeDefinitionID type) {
+  const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(walk->runtime, type);
   NexusError                       *error      = NEXUS_PROGRAM_ERROR_SUCCESS();
-  uint32                            live       = 0U;
-  uint32                            first      = 0U;
+  uint64                            live       = 0U;
+  uint64                            first      = 0U;
   uint32                            segment;
 
   for (segment = 0U; segment < table->segments_count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; segment++) {
@@ -253,22 +280,22 @@ static NexusError *f_verify_table(const FormaVerifyWalk *walk, const FormaTable 
         rest &= rest - 1U;
 
         if (local >= capacity || first + local >= table->slot_count) {
-          return f_verify_fault(walk, table->type, "lives past the end of its table");
+          return f_verify_fault(walk, type, "lives past the end of its table");
         }
 
         live++;
 
         if (definition->constrained) {
-          error = f_verify_value(walk, table->type, table->segments[segment] + ((uint_large)local * table->stride), 0U);
+          error = f_verify_value(walk, type, table->segments[segment] + ((uint_large)local * table->stride), 0U);
         }
       }
     }
 
-    first += (uint32)capacity;
+    first += capacity;
   }
 
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && live != table->record_count) {
-    return f_verify_fault(walk, table->type, "is missing from its table's count");
+    return f_verify_fault(walk, type, "is missing from its table's count");
   }
 
   return error;
@@ -282,20 +309,28 @@ NexusError *forma_verify_handle(const FormaHandle *handle) {
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
   walk.handle  = handle;
-  walk.claimed = f_verify_claims_create(handle);
+  walk.runtime = handle->runtime;
+  walk.words   = f_verify_claim_words_get(handle);
+  walk.claimed = forma_storage_bits_create(walk.words);
   error        = f_verify_heap(handle, walk.claimed);
 
   for (i = 0U; i < handle->tables_capacity && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
     if (handle->tables[i] != NULL) {
-      error = f_verify_table(&walk, handle->tables[i]);
+      walk.runtime = handle->runtime;
+      error        = f_verify_table(&walk, handle->tables[i], handle->tables[i]->type);
+    } else if (handle->stored_tables != NULL && handle->stored_tables[i] != NULL) {
+      /* Not yet converted: checked as the document stores it, and left so. */
+      walk.runtime = handle->stored_runtime;
+      error        = f_verify_table(&walk, handle->stored_tables[i], handle->stored_tables[i]->stored_type);
     }
   }
 
-  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && handle->has_root && !forma_table_record_is_live(handle, handle->root_type, handle->root_index)) {
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && handle->has_root &&
+      !f_verify_slot_is_live(forma_storage_table_peek(handle, handle->root_type), handle->root_index)) {
     error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "the root is not a record");
   }
 
-  nexus_memory_deallocate(walk.claimed);
+  forma_storage_bits_destroy(walk.claimed, walk.words);
 
   return error;
 }
@@ -303,7 +338,7 @@ NexusError *forma_verify_handle(const FormaHandle *handle) {
 #if FORMA_BYTE_SWAP
 
 /* FALSE when the block was marked before. */
-static boolean f_verify_claim(uint64 *claims, uint32 block) {
+static boolean f_verify_claim(uint64 *claims, uint64 block) {
   uint64 bit = (uint64)1U << (block % 64U);
 
   if ((claims[block / 64U] & bit) != 0U) {
@@ -335,8 +370,20 @@ static uint32 f_verify_index_swap(byte *value, boolean to_host) {
   return to_host ? *(uint32 *)(void *)value : before;
 }
 
+/* As f_verify_index_swap, for a block number, which may be only four-byte aligned. */
+static uint64 f_verify_block_swap(byte *value, boolean to_host) {
+  uint64 before;
+  uint64 after;
+
+  nexus_memory_bytes_copy(value, &before, 8U);
+  f_verify_word_swap(value, 8U);
+  nexus_memory_bytes_copy(value, &after, 8U);
+
+  return to_host ? after : before;
+}
+
 static void f_verify_value_swap(FormaVerifyWalk *walk, FormaTypeDefinitionID type, byte *value, boolean to_host, uint32 depth) {
-  const FormaRuntime               *runtime    = walk->handle->runtime;
+  const FormaRuntime               *runtime    = walk->runtime;
   const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(runtime, forma_runtime_type_get(runtime, type)->base);
   uint32                            i;
 
@@ -349,8 +396,10 @@ static void f_verify_value_swap(FormaVerifyWalk *walk, FormaTypeDefinitionID typ
   case FFR_INT32:
   case FFR_REAL32:
   case FFR_ENUM:
-  case FFR_REFERENCE:
     f_verify_word_swap(value, 4U);
+    break;
+  case FFR_REFERENCE:
+    f_verify_word_swap(value, definition->size);
     break;
   case FFR_UINT64:
   case FFR_INT64:
@@ -358,15 +407,15 @@ static void f_verify_value_swap(FormaVerifyWalk *walk, FormaTypeDefinitionID typ
     f_verify_word_swap(value, 8U);
     break;
   case FFR_TEXT:
-    f_verify_word_swap(value, 4U);
-    f_verify_word_swap(value + 4, 4U);
+    f_verify_word_swap(value, 8U);
+    f_verify_word_swap(value + 8, 4U);
     break;
   case FFR_LIST: {
     FormaTypeDefinitionID element = definition->info.list.element;
     uint32                size    = forma_runtime_type_get(runtime, element)->size;
-    uint32                block   = f_verify_index_swap(value, to_host);
-    uint32                count   = f_verify_index_swap(value + 4, to_host);
-    uint32                capacity;
+    uint64                block   = f_verify_block_swap(value, to_host);
+    uint32                count   = f_verify_index_swap(value + 8, to_host);
+    uint64                capacity;
     byte                 *data = forma_storage_block_get(walk->handle, block, &capacity);
 
     /* Each block is swapped once; a second reference to one is left for verification to reject. */
@@ -423,7 +472,7 @@ static void f_verify_headers_swap(FormaHandle *handle, boolean to_host) {
       byte  *header     = segment->memory + offset;
       uint32 size_class = f_verify_index_swap(header, to_host);
       uint32 state      = f_verify_index_swap(header + 4, to_host);
-      uint32 total;
+      uint64 total;
 
       if (state == 0U || size_class >= F_HEAP_CLASSES) {
         break;
@@ -435,10 +484,38 @@ static void f_verify_headers_swap(FormaHandle *handle, boolean to_host) {
       }
 
       if (state == F_HEAP_BLOCK_FREE) {
-        f_verify_word_swap(header + 8, 4U);
+        f_verify_word_swap(header + 8, 8U);
       }
 
       offset += total;
+    }
+  }
+}
+
+static void f_verify_table_swap(FormaVerifyWalk *walk, const FormaTable *table, FormaTypeDefinitionID type, boolean to_host) {
+  uint32 segment;
+
+  for (segment = 0U; segment < table->segments_count; segment++) {
+    uint64 *bits     = forma_storage_table_live_bits(table, segment);
+    uint64  capacity = (uint64)1U << (table->shift + segment);
+    uint64  local;
+
+    if (to_host) {
+      for (local = 0U; local < capacity; local += 64U) {
+        f_verify_word_swap((byte *)(bits + (local / 64U)), 8U);
+      }
+    }
+
+    for (local = 0U; local < capacity; local++) {
+      if ((bits[local / 64U] & ((uint64)1U << (local % 64U))) != 0U) {
+        f_verify_value_swap(walk, type, table->segments[segment] + ((uint_large)local * table->stride), to_host, 0U);
+      }
+    }
+
+    if (!to_host) {
+      for (local = 0U; local < capacity; local += 64U) {
+        f_verify_word_swap((byte *)(bits + (local / 64U)), 8U);
+      }
     }
   }
 }
@@ -448,35 +525,12 @@ static void f_verify_tables_swap(FormaVerifyWalk *walk, boolean to_host) {
   uint32             i;
 
   for (i = 0U; i < handle->tables_capacity; i++) {
-    const FormaTable *table = handle->tables[i];
-    uint32            segment;
-
-    if (table == NULL) {
-      continue;
-    }
-
-    for (segment = 0U; segment < table->segments_count; segment++) {
-      uint64 *bits     = forma_storage_table_live_bits(table, segment);
-      uint64  capacity = (uint64)1U << (table->shift + segment);
-      uint64  local;
-
-      if (to_host) {
-        for (local = 0U; local < capacity; local += 64U) {
-          f_verify_word_swap((byte *)(bits + (local / 64U)), 8U);
-        }
-      }
-
-      for (local = 0U; local < capacity; local++) {
-        if ((bits[local / 64U] & ((uint64)1U << (local % 64U))) != 0U) {
-          f_verify_value_swap(walk, table->type, table->segments[segment] + ((uint_large)local * table->stride), to_host, 0U);
-        }
-      }
-
-      if (!to_host) {
-        for (local = 0U; local < capacity; local += 64U) {
-          f_verify_word_swap((byte *)(bits + (local / 64U)), 8U);
-        }
-      }
+    if (handle->tables[i] != NULL) {
+      walk->runtime = handle->runtime;
+      f_verify_table_swap(walk, handle->tables[i], handle->tables[i]->type, to_host);
+    } else if (handle->stored_tables != NULL && handle->stored_tables[i] != NULL) {
+      walk->runtime = handle->stored_runtime;
+      f_verify_table_swap(walk, handle->stored_tables[i], handle->stored_tables[i]->stored_type, to_host);
     }
   }
 }
@@ -485,7 +539,9 @@ void forma_verify_bytes_swap(FormaHandle *handle, boolean to_host) {
   FormaVerifyWalk walk;
 
   walk.handle  = handle;
-  walk.claimed = f_verify_claims_create(handle);
+  walk.runtime = handle->runtime;
+  walk.words   = f_verify_claim_words_get(handle);
+  walk.claimed = forma_storage_bits_create(walk.words);
 
   /* Values need host-order headers to find their blocks. */
   if (to_host) {
@@ -496,7 +552,7 @@ void forma_verify_bytes_swap(FormaHandle *handle, boolean to_host) {
     f_verify_headers_swap(handle, FALSE);
   }
 
-  nexus_memory_deallocate(walk.claimed);
+  forma_storage_bits_destroy(walk.claimed, walk.words);
 }
 
 #else

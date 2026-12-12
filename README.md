@@ -3,13 +3,14 @@
 Forma owns the definition, representation and transformation of data across systemic boundaries.
 
 Types are declared as C (or registered by call). Records of them live in a document whose layout in memory is its file:
-opening maps it, edits happen in place, and a commit writes the changed pages, all or nothing.
+opening maps it, edits happen in place, and a commit writes the changed pages, all or nothing. A file far larger than
+memory costs what is used of it: opening a 1.2 GB document and reading one record takes 0.3 ms and 2 MB.
 
 ```c
 FormaTypeDefinitionID agent;
 FormaField            energy;
 FormaHandle          *handle;
-uint32                index;
+FormaRecordIndex      index;
 
 /* Error checks left out. */
 forma_parser_declarations_register(runtime, "struct Agent { char *name; double energy FORMA_DEFAULT(1); };");
@@ -25,37 +26,41 @@ forma_handle_save_as(handle, "agents.forma");
 forma_handle_destroy(handle);
 ```
 
+- Opening checks that the file is a sound Forma document. Ask for full verification (`FVL_FULL`) when the file comes
+  from someone else.
+- A table written with older types is converted when first used, matching fields by name.
+- The type system alone decides layouts, written out in `forma.h`, so any language can put its types over records.
 - Documents open on machines of another word size or byte order.
-- A document written with older types is converted on opening, matching fields by name.
 - `forma_format_write` and `forma_format_read` give a readable text form.
 - `forma_codegen <declarations> <prefix> <header>` writes C structs and typed accessors.
 - Custom types are registered with their size, alignment and hooks.
+- Record numbers are 32 bits; building with `FORMA_INDEX_64` makes them 64. Each build reads the other's files.
 
 ## Speed
 
-Medians of five runs on 1,000,000 records of 40 bytes (i7-12650H under Xen, clang -O3, 2026-12-12), in
+Medians of seven runs on 1,000,000 records of 40 bytes (i7-12650H under Xen, clang -O3, 2026-12-12), in
 milliseconds. Plain structs are the floor: an array in memory, written out whole.
 
-| Operation                           | Plain structs     | Forma          | Marshal |
-| ----------------------------------- | ----------------- | -------------- | ------- |
-| Build from structs                  | 32                | 32 (bulk)      | 88      |
-| Read two fields of every record     | 2.7               | 3.2 (spans)    | 2.6     |
-| Update three fields of every record | 3.6               | 4.0 (spans)    | 3.4     |
-| Read at random                      | 28                | 37 (view)      | 28      |
-| To a memory buffer                  | 5.4               | 5.7            | 6.0     |
-| From a memory buffer, checked       | 32                | 36             | 33      |
-| Save a new file, durable            | 45                | 87             | 49      |
-| Change one record, durable          | 0.7 (in place)    | 2.8 (atomic)   | 49      |
-| Open a file and read it all         | 8.0               | 5.8            | 30      |
-| Open a file of an older type        |                   | 71             | 68      |
-| Write as text                       |                   | 1070           | 3500    |
+| Operation                           | Plain structs  | Forma                              | Marshal |
+| ----------------------------------- | -------------- | ---------------------------------- | ------- |
+| Build from structs                  | 36             | 11 (bulk), 60 (record by record)   | 95      |
+| Read two fields of every record     | 3.3            | 2.8 (spans), 7.2 (record by record) | 2.9    |
+| Update three fields of every record | 4.0            | 3.6 (spans)                        | 3.7     |
+| Read at random                      | 34             | 18 (view), 36 (record by record)   | 33      |
+| To a memory buffer                  | 5.9            | 5.6                                | 6.2     |
+| From a memory buffer                | 34             | 36                                 | 36      |
+| Save a new file, durable            | 56             | 63                                 | 58      |
+| Change one record, durable          | 0.8 (in place) | 3.0 (atomic)                       | 61      |
+| Open a file and read it all         | 8.4            | 2.9, or 4.8 fully checked          | 33      |
+| Open an older type and read it all  |                | 38                                 | 74      |
+| Write as text                       |                | 1190                               | 4000    |
 
-- A table is a few segments that never move, so records keep their addresses as it grows. A random read pays
-  for finding the segment.
-- Saving a new file compacts the document into fresh memory first.
+- Saving is disk bound: each of the three varied from 45 to 75 ms between runs.
+- A record read or changed on its own costs a lookup and a check that it is live. Spans and views give the array.
 - A commit writes changed 4 KiB pages twice (journal, then in place). When nearly every page changed, it costs
   twice a whole-file write.
-- Appending one record at a time costs about 50 ns more than appending in bulk.
+- Segments of 2 MiB and more ask for large pages. Under the Linux defaults a first touch may then wait for the kernel
+  to compact memory.
 
 ```sh
 cmake --build <release build> --target forma_benchmark

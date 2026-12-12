@@ -102,7 +102,7 @@ int main(void) {
   uint_large            before_size;
   uint_large            after_size;
   uint_large            journal_size;
-  uint32                index;
+  FormaRecordIndex index;
   uint32                i;
 
   F_TEST_OK(forma_parser_declarations_register(test.runtime, "struct Row { uint32_t state; uint32_t fill[15]; };"));

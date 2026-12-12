@@ -499,7 +499,7 @@ static void f_runtime_builtins_register(FormaRuntime *runtime) {
   const FormaTypeDefinitionID real_target = FBTD_REAL32;
 #endif
 
-  static const uint32 sizes[FBTD_COUNT] = {1U, 2U, 4U, 8U, 16U, 1U, 2U, 4U, 8U, 4U, 8U, 8U, 1U, 8U, 8U};
+  static const uint32 sizes[FBTD_COUNT] = {1U, 2U, 4U, 8U, 16U, 1U, 2U, 4U, 8U, 4U, 8U, 8U, 1U, 8U, (uint32)NEXUS_SIZEOF(FormaText)};
 
   const FormaStructFieldDefinitionByName uint128_fields[2] = {{"lo", "uint64", NULL}, {"hi", "uint64", NULL}};
 
@@ -543,6 +543,7 @@ FormaRuntime *forma_runtime_registry_create(void) {
   runtime = (FormaRuntime *)nexus_memory_allocate(NEXUS_SIZEOF(*runtime));
   nexus_memory_bytes_clear(runtime, NEXUS_SIZEOF(*runtime));
 
+  runtime->reference_size   = (uint32)NEXUS_SIZEOF(FormaReference);
   runtime->type_definitions = nexus_data_slabbed_list_create(NEXUS_SIZEOF(FormaRuntimeTypeDefinition), 64U, 64U);
 
   nexus_data_hashmap_config_initialize(&names_config, NEXUS_SIZEOF(const char *), NEXUS_SIZEOF(FormaTypeDefinitionID));
@@ -996,7 +997,7 @@ NexusError *forma_runtime_type_definition_register_list(FormaRuntime *runtime, F
   }
 
   definition->representation    = FFR_LIST;
-  definition->size              = 8U;
+  definition->size              = (uint32)NEXUS_SIZEOF(FormaList);
   definition->alignment         = 4U;
   definition->holds_storage     = TRUE;
   definition->constrained       = TRUE;
@@ -1023,8 +1024,8 @@ NexusError *forma_runtime_type_definition_register_reference(FormaRuntime *runti
   }
 
   definition->representation        = FFR_REFERENCE;
-  definition->size                  = 4U;
-  definition->alignment             = 4U;
+  definition->size                  = runtime->reference_size;
+  definition->alignment             = runtime->reference_size;
   definition->constrained           = TRUE;
   definition->info.reference.target = target;
 

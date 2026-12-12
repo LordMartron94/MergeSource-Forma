@@ -5,7 +5,7 @@
 
 const char *forma_string_get(const FormaHandle *handle, FormaText value) {
   const byte *data;
-  uint32      capacity;
+  uint64      capacity;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
@@ -22,8 +22,8 @@ NexusError *forma_string_set(FormaHandle *handle, FormaText *value, const char *
   NexusError *error;
   byte       *data;
   uint_large  length;
-  uint32      capacity;
-  uint32      block;
+  uint64      capacity;
+  uint64      block;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(value != NULL, "value must not be NULL");
@@ -54,7 +54,7 @@ NexusError *forma_string_set(FormaHandle *handle, FormaText *value, const char *
     nexus_memory_bytes_move(text, data, length);
     data[length]  = 0U;
     value->length = (uint32)length;
-    forma_storage_dirty_mark(handle, (uint64)value->_block * F_HEAP_UNIT, (uint64)capacity + 8U);
+    forma_storage_dirty_mark(handle, value->_block * F_HEAP_UNIT, capacity + 8U);
 
     return NEXUS_PROGRAM_ERROR_SUCCESS();
   }
@@ -64,8 +64,8 @@ NexusError *forma_string_set(FormaHandle *handle, FormaText *value, const char *
     return error;
   }
 
-  /* Copied before the old block is freed, as the source may lie in it. */
-  nexus_memory_bytes_copy(text, data, length);
+  /* Copied before the old block is freed, as the source may lie in it. A damaged heap can make them overlap. */
+  nexus_memory_bytes_move(text, data, length);
   data[length] = 0U;
 
   forma_storage_block_release(handle, value->_block);

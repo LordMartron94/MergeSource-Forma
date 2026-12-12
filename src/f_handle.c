@@ -31,97 +31,11 @@ static boolean f_handle_is_dirty(const FormaHandle *handle) {
   return FALSE;
 }
 
-/*
-Binds a freshly read document to the client's types. When they store values identically the document
-is used where it lies; otherwise it is converted into new storage, and *io_handle is replaced.
-*/
-static NexusError *f_handle_bind(FormaHandle **io_handle, FormaRuntime *runtime) {
-  FormaHandle           *handle = *io_handle;
-  const FormaRuntime    *file   = handle->runtime;
-  FormaTypeDefinitionID *types;
-  FormaHandle           *converted;
-  FormaTable           **tables;
-  NexusError            *error;
-  FormaTypeDefinitionID  root_type = 0U;
-  uint32                 capacity;
-  uint32                 i;
-  uint32                 j;
-  boolean                matched = TRUE;
-
-  types = (FormaTypeDefinitionID *)nexus_memory_allocate((handle->tables_capacity + 1U) * NEXUS_SIZEOF(*types));
-  error = NEXUS_PROGRAM_ERROR_SUCCESS();
-
-  for (i = 0U; i < handle->tables_capacity && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
-    if (handle->tables[i] == NULL) {
-      continue;
-    }
-
-    error = forma_schema_types_adopt(runtime, file, (FormaTypeDefinitionID)i, &types[i]);
-    if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
-      break;
-    }
-
-    if (!forma_transform_types_match(file, (FormaTypeDefinitionID)i, runtime, types[i])) {
-      matched = FALSE;
-      continue;
-    }
-
-    types[i] = forma_runtime_type_get(runtime, types[i])->base;
-
-    /* Two tables the client now sees as one type cannot stay where they are. */
-    for (j = 0U; j < i; j++) {
-      if (handle->tables[j] != NULL && types[j] == types[i]) {
-        matched = FALSE;
-      }
-    }
-  }
-
-  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && matched) {
-    if (handle->has_root) {
-      error     = forma_schema_types_adopt(runtime, file, handle->root_type, &root_type);
-      root_type = error->code == GLOBAL_NEXUS_ERROR_SUCCESS ? forma_runtime_type_get(runtime, root_type)->base : root_type;
-    }
-  }
-
-  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
-    nexus_memory_deallocate(types);
-
-    return error;
-  }
-
-  if (matched) {
-    capacity = 32U;
-
-    for (i = 0U; i < handle->tables_capacity; i++) {
-      while (handle->tables[i] != NULL && capacity <= types[i]) {
-        capacity *= 2U;
-      }
-    }
-
-    tables = (FormaTable **)nexus_memory_allocate(capacity * NEXUS_SIZEOF(*tables));
-    nexus_memory_bytes_clear((void *)tables, capacity * NEXUS_SIZEOF(*tables));
-
-    for (i = 0U; i < handle->tables_capacity; i++) {
-      if (handle->tables[i] != NULL) {
-        handle->tables[i]->type = types[i];
-        tables[types[i]]        = handle->tables[i];
-      }
-    }
-
-    if (handle->tables != NULL) {
-      nexus_memory_deallocate((void *)handle->tables);
-    }
-
-    handle->tables          = tables;
-    handle->tables_capacity = capacity;
-    handle->root_type       = root_type;
-    handle->runtime         = runtime;
-    nexus_memory_deallocate(types);
-
-    return NEXUS_PROGRAM_ERROR_SUCCESS();
-  }
-
-  nexus_memory_deallocate(types);
+/* Converts a whole document at once, into new storage, and puts that in *io_handle's place. */
+static NexusError *f_handle_document_convert(FormaHandle **io_handle, FormaRuntime *runtime) {
+  FormaHandle *handle = *io_handle;
+  FormaHandle *converted;
+  NexusError  *error;
 
   /* Conversion follows links and lists, so the source is checked first whatever was asked. */
   error = forma_verify_handle(handle);
@@ -146,12 +60,156 @@ static NexusError *f_handle_bind(FormaHandle **io_handle, FormaRuntime *runtime)
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
+/* Gives the handle what converting a table on first use needs. It takes the document's registry. */
+static NexusError *f_handle_conversion_prepare(FormaHandle *handle, FormaRuntime *file, const FormaRuntime *runtime, FormaTable **stored) {
+  char        name[F_NAME_SIZE_MAX + 32U];
+  NexusError *error;
+  uint32      i;
+
+  error = nexus_threads_mutex_create(&handle->conversion_lock);
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  handle->stored_runtime = file;
+  handle->stored_tables  = stored;
+  handle->stored_adopted = (FormaTypeDefinitionID *)nexus_memory_allocate(file->types_count * NEXUS_SIZEOF(*handle->stored_adopted));
+
+  for (i = 0U; i < file->types_count; i++) {
+    FormaTypeDefinitionID found;
+
+    forma_schema_name_get(file, (FormaTypeDefinitionID)i, name);
+    handle->stored_adopted[i] = forma_runtime_type_definition_id_find(runtime, name, &found)
+                                    ? forma_runtime_type_get(runtime, found)->base
+                                    : (FormaTypeDefinitionID)FORMA_TYPE_DEFINITIONS_REGISTERED_MAX;
+  }
+
+  /* Readers search the segment list while another converts, so it must not move from here on. */
+  forma_storage_segments_hold(handle);
+
+  return error;
+}
+
+/*
+Binds a freshly read document to the client's types. A table whose type stores values identically is
+used where it lies; any other stays as the document has it until it is first used. Only a document
+whose tables no longer map one to one onto the program's types is converted whole, replacing
+*io_handle. None of this reads a record.
+*/
+static NexusError *f_handle_bind(FormaHandle **io_handle, FormaRuntime *runtime) {
+  FormaHandle           *handle = *io_handle;
+  FormaRuntime          *file   = handle->runtime;
+  FormaTypeDefinitionID *types;
+  FormaTable           **tables;
+  FormaTable           **stored;
+  boolean               *matched;
+  NexusError            *error     = NEXUS_PROGRAM_ERROR_SUCCESS();
+  FormaTypeDefinitionID  root_type = 0U;
+  uint32                 count     = handle->tables_capacity;
+  uint32                 capacity  = 32U;
+  uint32                 i;
+  uint32                 j;
+  boolean                whole = FALSE;
+  boolean                stale = FALSE;
+
+  types   = (FormaTypeDefinitionID *)nexus_memory_allocate((count + 1U) * NEXUS_SIZEOF(*types));
+  matched = (boolean *)nexus_memory_allocate((count + 1U) * NEXUS_SIZEOF(*matched));
+
+  for (i = 0U; i < count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
+    const FormaRuntimeTypeDefinition *definition;
+
+    if (handle->tables[i] == NULL) {
+      continue;
+    }
+
+    error = forma_schema_types_adopt(runtime, file, (FormaTypeDefinitionID)i, &types[i]);
+    if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+      break;
+    }
+
+    matched[i] = forma_transform_types_match(file, (FormaTypeDefinitionID)i, runtime, types[i]);
+    stale      = (boolean)(stale || !matched[i]);
+    types[i]   = forma_runtime_type_get(runtime, types[i])->base;
+    definition = forma_runtime_type_get(runtime, types[i]);
+    whole      = (boolean)(whole || definition->definition_kind != FTDK_STRUCT || definition->size == 0U);
+
+    /* Two tables the client now sees as one type cannot stay where they are. */
+    for (j = 0U; j < i; j++) {
+      whole = (boolean)(whole || (handle->tables[j] != NULL && types[j] == types[i]));
+    }
+
+    while (capacity <= types[i]) {
+      capacity *= 2U;
+    }
+  }
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && !whole && handle->has_root) {
+    error = forma_schema_types_adopt(runtime, file, handle->root_type, &root_type);
+
+    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+      root_type = forma_runtime_type_get(runtime, root_type)->base;
+    }
+  }
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && whole) {
+    error = f_handle_document_convert(io_handle, runtime);
+  } else if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+    tables = (FormaTable **)nexus_memory_allocate(capacity * NEXUS_SIZEOF(*tables));
+    stored = (FormaTable **)nexus_memory_allocate(capacity * NEXUS_SIZEOF(*stored));
+    nexus_memory_bytes_clear((void *)tables, capacity * NEXUS_SIZEOF(*tables));
+    nexus_memory_bytes_clear((void *)stored, capacity * NEXUS_SIZEOF(*stored));
+
+    for (i = 0U; i < count; i++) {
+      FormaTable *table = handle->tables[i];
+
+      if (table != NULL) {
+        table->type = types[i];
+
+        if (matched[i]) {
+          tables[types[i]] = table;
+        } else {
+          stored[types[i]] = table;
+        }
+      }
+    }
+
+    if (handle->tables != NULL) {
+      nexus_memory_deallocate((void *)handle->tables);
+    }
+
+    handle->tables          = tables;
+    handle->tables_capacity = capacity;
+    handle->root_type       = root_type;
+    handle->runtime         = runtime;
+
+    if (stale) {
+      error = f_handle_conversion_prepare(handle, file, runtime, stored);
+    }
+
+    if (!stale || error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+      for (i = 0U; i < capacity; i++) {
+        if (stored[i] != NULL) {
+          nexus_memory_deallocate(stored[i]);
+        }
+      }
+
+      nexus_memory_deallocate((void *)stored);
+    }
+  }
+
+  nexus_memory_deallocate(types);
+  nexus_memory_deallocate(matched);
+
+  return error;
+}
+
 /* Turns mapped document bytes into a handle, which owns the mapping; on failure it is released. */
 static NexusError *f_handle_load(FormaRuntime *runtime, byte *mapping, uint64 mapping_size, FormaVerificationLevel level, FormaHandle **out_handle) {
   FormaHeader   header;
   FormaRuntime *file;
   FormaHandle  *handle;
   NexusError   *error;
+  boolean       owns_file;
 
   error = forma_schema_header_read(mapping, mapping_size, &header);
 
@@ -187,31 +245,39 @@ static NexusError *f_handle_load(FormaRuntime *runtime, byte *mapping, uint64 ma
     error = forma_verify_handle(handle);
   }
 
+  /* A handle with tables still to convert holds the document's types, and releases them itself. */
+  owns_file = (boolean)(handle->stored_runtime != file);
+
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     *out_handle = handle;
   } else {
     forma_storage_handle_destroy(handle);
   }
 
-  forma_runtime_destroy(file);
+  if (owns_file) {
+    forma_runtime_destroy(file);
+  }
 
   return error;
 }
 
-/* Writes the whole image beside path and renames it over, keeping the new file locked. */
-static NexusError *f_handle_rewrite(FormaHandle *handle) {
+/*
+Writes the whole image beside path, with header as its first page, and renames it over. The new file
+comes back open and locked.
+*/
+static NexusError *f_handle_file_write(const FormaHandle *handle, const NexusPath *path, uint64 identifier, const byte *header,
+                                       NexusFileHandle **out_file) {
   NexusFileHandle *file;
   NexusPath        temporary;
-  NexusPath        journal;
   NexusError      *error;
   char             suffix[F_HANDLE_TEMPORARY_SUFFIX_SIZE];
   boolean          locked = FALSE;
   uint32           i;
 
   /* Named after the document, so two writers creating one path do not share a file. */
-  (void)nexus_strings_string_format_with_truncation(suffix, NEXUS_SIZEOF(suffix), ".tmp-%016llx", (unsigned long long)handle->identifier);
+  (void)nexus_strings_string_format_with_truncation(suffix, NEXUS_SIZEOF(suffix), ".tmp-%016llx", (unsigned long long)identifier);
 
-  error = forma_journal_path_get(&handle->path, suffix, &temporary);
+  error = forma_journal_path_get(path, suffix, &temporary);
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     error = nexus_filesystem_file_open(&temporary, NFM_WRITE_BINARY_PLUS, &file);
   }
@@ -227,7 +293,7 @@ static NexusError *f_handle_rewrite(FormaHandle *handle) {
   }
 
   for (i = 0U; i < handle->segments_count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
-    error = nexus_filesystem_file_write_at(file, handle->segments[i].memory, (uint_large)handle->segments[i].size,
+    error = nexus_filesystem_file_write_at(file, i == 0U ? header : handle->segments[i].memory, (uint_large)handle->segments[i].size,
                                            (uint_large)handle->segments[i].offset);
   }
 
@@ -236,13 +302,44 @@ static NexusError *f_handle_rewrite(FormaHandle *handle) {
   }
 
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-    error = nexus_filesystem_path_rename(&temporary, &handle->path);
+    error = nexus_filesystem_path_rename(&temporary, path);
   }
 
   if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
     (void)nexus_filesystem_file_close(file);
     (void)nexus_filesystem_file_delete(&temporary);
 
+    return error;
+  }
+
+  *out_file = file;
+
+  return error;
+}
+
+/* Makes a renamed file durable and removes a journal that belonged to the one it replaced. */
+static NexusError *f_handle_rename_settle(const NexusPath *path) {
+  NexusPath   journal;
+  NexusError *error = forma_journal_directory_sync(path);
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+    error = forma_journal_path_get(path, ".journal", &journal);
+  }
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+    error = nexus_filesystem_file_delete(&journal);
+  }
+
+  return error;
+}
+
+/* Writes the whole image over the document's file, keeping the new file locked. */
+static NexusError *f_handle_rewrite(FormaHandle *handle) {
+  NexusFileHandle *file = NULL;
+  NexusError      *error;
+
+  error = f_handle_file_write(handle, &handle->path, handle->identifier, handle->segments[0].memory, &file);
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
     return error;
   }
 
@@ -257,14 +354,70 @@ static NexusError *f_handle_rewrite(FormaHandle *handle) {
 
   handle->file = file;
 
-  error = forma_journal_directory_sync(&handle->path);
-  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-    error = forma_journal_path_get(&handle->path, ".journal", &journal);
+  return f_handle_rename_settle(&handle->path);
+}
+
+/* TRUE when the image as it stands wastes no room on anything removed or released. */
+static boolean f_handle_is_compact(const FormaHandle *handle) {
+  uint32 i;
+
+  for (i = 0U; i < handle->segments_count; i++) {
+    if (handle->segments[i].kind == FSK_FREE) {
+      return FALSE;
+    }
   }
 
-  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-    error = nexus_filesystem_file_delete(&journal);
+  for (i = 0U; i < F_HEAP_CLASSES; i++) {
+    if (handle->heap_free[i] != 0U) {
+      return FALSE;
+    }
   }
+
+  for (i = 0U; i < handle->tables_capacity; i++) {
+    const FormaTable *table = handle->tables[i];
+
+    if (table == NULL && handle->stored_tables != NULL) {
+      table = handle->stored_tables[i];
+    }
+
+    if (table != NULL && table->record_count != table->slot_count) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+/* Saves the image as it stands to another path, as a document of its own. */
+static NexusError *f_handle_image_save(FormaHandle *handle, const NexusPath *path) {
+  NexusFileHandle *file;
+  NexusError      *error;
+  byte             header[F_PAGE_SIZE];
+  uint64           identifier;
+
+  error = nexus_entropy_system_fill((byte *)&identifier, NEXUS_SIZEOF(identifier));
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+    error = forma_schema_seal(handle);
+  }
+
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  /* A journal of the document this came from must never be applied to the new file. */
+  nexus_memory_bytes_copy(handle->segments[0].memory, header, F_PAGE_SIZE);
+  forma_schema_header_identify(header, identifier);
+
+  forma_verify_bytes_swap(handle, FALSE);
+  error = f_handle_file_write(handle, path, identifier, header, &file);
+  forma_verify_bytes_swap(handle, TRUE);
+
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  error = f_handle_rename_settle(path);
+  (void)nexus_filesystem_file_close(file);
 
   return error;
 }
@@ -299,7 +452,7 @@ void forma_handle_destroy(FormaHandle *handle) {
 }
 
 NexusError *forma_handle_open(FormaRuntime *runtime, const char *path, const FormaOpenDescriptor *descriptor, FormaHandle **out_handle) {
-  FormaOpenDescriptor defaults = {FOM_READ, FVL_FULL, FALSE};
+  FormaOpenDescriptor defaults = {FOM_READ, FVL_STRUCTURE, FALSE};
   NexusFileHandle    *file;
   FormaHandle        *handle = NULL;
   NexusPath           document;
@@ -358,7 +511,8 @@ NexusError *forma_handle_open(FormaRuntime *runtime, const char *path, const For
   } else if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && size < F_PAGE_SIZE) {
     error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "'%s' is not a Forma document", path);
   } else if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-    error = nexus_memory_map(file, size, NMP_READ_WRITE, NMS_PRIVATE, &mapping, &mapped_size);
+    /* Private, so edits stay in memory until committed; unreserved, as a document may exceed it. */
+    error = nexus_memory_map(file, size, NMP_READ_WRITE, NMS_PRIVATE_UNRESERVED, &mapping, &mapped_size);
 
     if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
       error = forma_journal_recover(&document, writable ? file : NULL, (byte *)mapping, mapped_size, &applied);
@@ -405,14 +559,14 @@ NexusError *forma_handle_open_image(FormaRuntime *runtime, const byte *image, ui
     return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "not a Forma document");
   }
 
-  error = nexus_memory_map(NULL, image_size, NMP_READ_WRITE, NMS_PRIVATE, &mapping, &mapped_size);
+  error = nexus_memory_map(NULL, image_size, NMP_READ_WRITE, NMS_PRIVATE_UNRESERVED, &mapping, &mapped_size);
   if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
     return error;
   }
 
   nexus_memory_bytes_copy(image, mapping, image_size);
 
-  error = f_handle_load(runtime, (byte *)mapping, mapped_size, descriptor == NULL ? FVL_FULL : descriptor->verification, &handle);
+  error = f_handle_load(runtime, (byte *)mapping, mapped_size, descriptor == NULL ? FVL_STRUCTURE : descriptor->verification, &handle);
   if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
     return error;
   }
@@ -468,8 +622,11 @@ NexusError *forma_handle_commit(FormaHandle *handle) {
     return error;
   }
 
+  /* Only set words are written, so a large map stays as empty as it was. */
   for (i = 0U; i < handle->dirty_words; i++) {
-    handle->dirty[i] = 0U;
+    if (handle->dirty[i] != 0U) {
+      handle->dirty[i] = 0U;
+    }
   }
 
   handle->committed_size    = handle->image_size;
@@ -514,7 +671,9 @@ NexusError *forma_handle_save_as(FormaHandle *handle, const char *path) {
     }
   }
 
-  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && f_handle_is_compact(handle)) {
+    error = f_handle_image_save(handle, &target);
+  } else if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     copy  = f_handle_new(handle->runtime);
     error = forma_transform_document_copy(handle, copy, &data_loss);
 
@@ -568,7 +727,7 @@ boolean forma_handle_data_loss_get(const FormaHandle *handle) {
   return handle->data_loss;
 }
 
-NexusError *forma_handle_root_set(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index) {
+NexusError *forma_handle_root_set(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index) {
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
   if (!handle->writable) {
@@ -576,7 +735,7 @@ NexusError *forma_handle_root_set(FormaHandle *handle, FormaTypeDefinitionID typ
   }
 
   if (!forma_table_record_is_live(handle, type, index)) {
-    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %u to make the root", index);
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %llu to make the root", (unsigned long long)index);
   }
 
   handle->root_type  = forma_runtime_type_get(handle->runtime, type)->base;
@@ -587,7 +746,7 @@ NexusError *forma_handle_root_set(FormaHandle *handle, FormaTypeDefinitionID typ
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-boolean forma_handle_root_get(const FormaHandle *handle, FormaTypeDefinitionID *out_type, uint32 *out_index) {
+boolean forma_handle_root_get(const FormaHandle *handle, FormaTypeDefinitionID *out_type, FormaRecordIndex *out_index) {
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(out_type != NULL && out_index != NULL, "outputs must not be NULL");
 

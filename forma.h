@@ -154,35 +154,52 @@ typedef enum FormaRepresentation {
 } FormaRepresentation;
 
 /*
-Summary: a stored text value; zero-initialized means empty.
-Description: read with forma_string_get and write with forma_string_set.
+Summary: a record's number, and counts of records.
+Description:
+  32 bits unless built with FORMA_INDEX_64, which the library and everything
+  that includes this header must agree on. A file records which width wrote it;
+  either build opens the other's and converts its links on first use.
 */
+#ifdef FORMA_INDEX_64
+typedef uint64 FormaRecordIndex;
+#else
+typedef uint32 FormaRecordIndex;
+#endif
+
+/*
+Summary: a stored text value; zero-initialized means empty.
+Description:
+  read with forma_string_get and write with forma_string_set. Twelve bytes,
+  aligned to four.
+*/
+#pragma pack(push, 4)
 typedef struct FormaText {
-  uint32 _block;
+  uint64 _block;
   uint32 length; /* bytes, without the terminating NUL */
 } FormaText;
 
 /*
 Summary: a stored growable array; zero-initialized means empty.
-Description: read and change it through forma_list_*.
+Description: read and change it through forma_list_*. Twelve bytes, aligned to four.
 */
 typedef struct FormaList {
-  uint32 _block;
+  uint64 _block;
   uint32 count;
 } FormaList;
+#pragma pack(pop)
 
 /* Summary: a stored link to a record of one struct type; zero is the null link. */
-typedef uint32 FormaReference;
+typedef FormaRecordIndex FormaReference;
 
 #define FORMA_REFERENCE_NULL 0U
 
 /* Summary: the link to the record at index. */
-static NEXUS_MAYBE_UNUSED FormaReference forma_reference_make(uint32 index) {
+static NEXUS_MAYBE_UNUSED FormaReference forma_reference_make(FormaRecordIndex index) {
   return index + 1U;
 }
 
 /* Summary: the record index a non-null link refers to. */
-static NEXUS_MAYBE_UNUSED uint32 forma_reference_index_get(FormaReference reference) {
+static NEXUS_MAYBE_UNUSED FormaRecordIndex forma_reference_index_get(FormaReference reference) {
   return reference - 1U;
 }
 
@@ -433,6 +450,42 @@ extern NexusError *forma_runtime_type_definition_register_reference(FormaRuntime
                                                                     FormaTypeDefinitionID *out_definition_id);
 
 /*
+Summary: the layout of every type in memory, by which any language puts its own types over records.
+Description:
+  The type system alone decides layouts. Files, source text, journals and generated code follow it and
+  add nothing to it: a file stating another size for a type is refused. A program in another language reads
+  a type's definition and reaches each value at the stated offsets.
+
+  Values are in the machine's byte order; a file written in the other order is turned on opening.
+
+    type                          size                        alignment
+    uint8 ... int64               as named                    its size
+    real32, real64                4, 8                        its size
+    real                          real64 or real32, as built  its size
+    boolean                       1, zero or one              1
+    timestamp                     8, unsigned                 8
+    uint128                       16: lo then hi, as uint64   8
+    enum                          4, signed                   4
+    text                          12: FormaText               4
+    list<T>                       12: FormaList               4
+    ref<T>                        4 or 8: FormaReference      its size
+    T[count]                      count values of T, adjoined that of T
+    opaque                        as declared                 as declared
+    alias                         as the original             as the original
+
+  struct  Fields in declared order, each at the next multiple of its alignment. The alignment is the largest
+          among them (1 with none) and the size is rounded up to it. info.t_struct.offsets holds the offsets.
+  union   A uint32 at offset 0 numbers the variant, from zero in declared order. Every variant starts at 4
+          rounded up to the union's alignment, which is the largest among them and at least 4. The size is
+          that start plus the largest variant, rounded up to the alignment.
+  record  The records of a type lie one after another, its size apart.
+  link    A record's index plus one; zero is the null link.
+
+  The bytes of a text and the elements of a list lie elsewhere in the document: forma_string_get and
+  forma_list_get reach them, and _block means nothing to anyone else.
+*/
+
+/*
 Summary: describes a registered type definition through a borrowed read-only view.
 Description:
   Only the info member selected by definition_kind is meaningful; primitives
@@ -569,7 +622,8 @@ Description:
   There is one table per struct type. Record addresses stay fixed for the life
   of the handle: adding records never moves existing ones.
 Thread-safety:
-  Concurrent readers are safe. A writer needs exclusive access.
+  Concurrent readers are safe, the first use of an older table included. A
+  writer needs exclusive access.
 */
 typedef struct FormaHandle FormaHandle;
 
@@ -582,14 +636,14 @@ typedef enum FormaOpenMode {
 } FormaOpenMode;
 
 typedef enum FormaVerificationLevel {
-  FVL_FULL,      /* every value is checked; safe for documents from anyone */
-  FVL_STRUCTURE, /* only the document's structure; for files this program wrote */
+  FVL_STRUCTURE, /* the header, types and table layout; values are bounds-checked as they are used */
+  FVL_FULL,      /* every value and the allocator's bookkeeping; for documents from others */
 
   FVL_COUNT
 } FormaVerificationLevel;
 
 /*
-Summary: how to open a document. Zero-initialized means read with full verification.
+Summary: how to open a document. Zero-initialized means read with the structure check.
 */
 typedef struct FormaOpenDescriptor {
   FormaOpenMode          mode;
@@ -615,27 +669,32 @@ extern void forma_handle_destroy(FormaHandle *handle);
 /*
 Summary: opens a document file.
 Description:
-  The file is mapped, not read. A writer takes an exclusive lock and readers a
-  shared one until the handle is destroyed. An interrupted commit is finished
-  or discarded first. Stored types are matched to registered ones by name:
-  unregistered names are registered from the document, and records of a type
-  whose definition changed are converted in memory, matching fields by name,
-  converting numbers and filling new fields with their defaults.
+  The file is mapped, not read, so opening costs the same for any size. A
+  writer takes an exclusive lock and readers a shared one until the handle is
+  destroyed. An interrupted commit is finished or discarded first. Stored types
+  are matched to registered ones by name: unregistered names are registered
+  from the document. A table whose definition changed is converted in memory
+  the first time it is used, matching fields by name, converting numbers and
+  filling new fields with their defaults; other tables are not touched. A
+  commit writes converted tables in their new types and leaves the rest.
 Params:
-  descriptor  nullable; NULL means read with full verification
+  descriptor  nullable; NULL means read with the structure check
   out_handle  out; NULL on failure
 Ownership: borrows runtime, which must outlive the handle.
 Errors:
   NULL runtime, path or out_handle asserts. Returns OS errors, or
   GLOBAL_FORMA_HANDLE_LOCKED, CORRUPT or UNSUPPORTED_VERSION.
 Complexity:
-  O(document) with full verification or conversion, else O(types and segments).
+  O(types and segments), or O(document) with full verification. Converting a
+  table costs O(its records) when it is first used.
 */
 extern NexusError *forma_handle_open(FormaRuntime *runtime, const char *path, const FormaOpenDescriptor *descriptor, FormaHandle **out_handle);
 
 /*
 Summary: opens a document held in memory, such as one received from elsewhere.
-Description: the bytes are copied. descriptor->mode is ignored; the handle has no file.
+Description:
+  The bytes are copied. descriptor->mode is ignored; the handle has no file.
+  Pass FVL_FULL for bytes from someone else.
 Errors: as forma_handle_open.
 */
 extern NexusError *forma_handle_open_image(FormaRuntime *runtime, const byte *image, uint_large image_size, const FormaOpenDescriptor *descriptor,
@@ -658,8 +717,11 @@ Errors:
 extern NexusError *forma_handle_commit(FormaHandle *handle);
 
 /*
-Summary: writes a compacted copy of the document to another file, replacing it atomically.
-Description: unused space left by removed records and replaced text is dropped.
+Summary: writes a copy of the document to another file, replacing it atomically.
+Description:
+  Unused space left by removed records and replaced text is dropped. A document
+  that holds none is written as it is, without first building a second copy;
+  tables of older types that are written that way keep their types.
 Errors: NULL arguments assert. Returns OS errors or GLOBAL_FORMA_HANDLE_LOCKED.
 */
 extern NexusError *forma_handle_save_as(FormaHandle *handle, const char *path);
@@ -677,7 +739,7 @@ Errors: NULL arguments assert.
 */
 extern void forma_handle_image_write(FormaHandle *handle, byte *buffer);
 
-/* Summary: TRUE when opening converted the document in a way that dropped data. */
+/* Summary: TRUE when a conversion so far dropped data; tables not yet used have not been converted. */
 extern boolean forma_handle_data_loss_get(const FormaHandle *handle);
 
 /*
@@ -686,13 +748,13 @@ Errors:
   NULL handle asserts. Returns GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND when there
   is no such live record, or READ_ONLY.
 */
-extern NexusError *forma_handle_root_set(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+extern NexusError *forma_handle_root_set(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index);
 
 /*
 Summary: reads the root record's type and index.
 Returns: FALSE when no live root is set.
 */
-extern boolean forma_handle_root_get(const FormaHandle *handle, FormaTypeDefinitionID *out_type, uint32 *out_index);
+extern boolean forma_handle_root_get(const FormaHandle *handle, FormaTypeDefinitionID *out_type, FormaRecordIndex *out_index);
 
 /* -------------------------------------------------------------------------- */
 /* TABLE                                                                      */
@@ -707,7 +769,7 @@ Errors:
   not a defined struct.
 Complexity: O(record size) amortized.
 */
-extern NexusError *forma_table_record_append(FormaHandle *handle, FormaTypeDefinitionID type, uint32 *out_index);
+extern NexusError *forma_table_record_append(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex *out_index);
 
 /*
 Summary: adds records copied from an array of structs laid out like the type.
@@ -720,8 +782,8 @@ Errors:
   or list member.
 Complexity: O(count times record size).
 */
-extern NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionID type, const void *records, uint32 count,
-                                              uint32 *out_first_index);
+extern NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionID type, const void *records, FormaRecordIndex count,
+                                              FormaRecordIndex *out_first_index);
 
 /*
 Summary: copies consecutive records out into an array of structs.
@@ -731,8 +793,8 @@ Errors:
   GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND when the range passes the table's end.
   Removed slots are copied as they are; check them with forma_table_record_is_live.
 */
-extern NexusError *forma_table_records_copy(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, uint32 count,
-                                            void *out_records);
+extern NexusError *forma_table_records_copy(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex first_index,
+                                            FormaRecordIndex count, void *out_records);
 
 /*
 Summary: removes a record and releases its text and lists.
@@ -741,14 +803,14 @@ Description:
 Errors:
   NULL handle asserts. Returns GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND or READ_ONLY.
 */
-extern NexusError *forma_table_record_remove(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+extern NexusError *forma_table_record_remove(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index);
 
 /*
 Summary: borrows a record for reading.
 Returns: the record, or NULL when there is no such live record.
 Ownership: borrowed until the record is removed or the handle destroyed.
 */
-extern const void *forma_table_record_get(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+extern const void *forma_table_record_get(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index);
 
 /*
 Summary: borrows a record for writing and marks it changed.
@@ -757,16 +819,16 @@ Returns: the record, or NULL when there is no such live record or the handle
 Ownership:
   Write through it only until the next commit; obtain it again afterwards.
 */
-extern void *forma_table_record_edit(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+extern void *forma_table_record_edit(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index);
 
 /* Summary: TRUE when index names a live record of the type. */
-extern boolean forma_table_record_is_live(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+extern boolean forma_table_record_is_live(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index);
 
 /* Summary: one past the highest index ever used in the type's table. */
-extern uint32 forma_table_slot_count_get(const FormaHandle *handle, FormaTypeDefinitionID type);
+extern FormaRecordIndex forma_table_slot_count_get(const FormaHandle *handle, FormaTypeDefinitionID type);
 
 /* Summary: the number of live records of the type. */
-extern uint32 forma_table_record_count_get(const FormaHandle *handle, FormaTypeDefinitionID type);
+extern FormaRecordIndex forma_table_record_count_get(const FormaHandle *handle, FormaTypeDefinitionID type);
 
 /*
 Summary: borrows the longest contiguous run of slots starting at first_index.
@@ -776,13 +838,14 @@ Description:
 Params: out_records  out; NULL with a zero count past the end
 Returns: the number of slots in the run.
 */
-extern uint32 forma_table_span_get(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, const void **out_records);
+extern FormaRecordIndex forma_table_span_get(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex first_index,
+                                             const void **out_records);
 
 /*
 Summary: borrows a contiguous run for writing and marks all of it changed.
 Returns: as forma_table_span_get; zero when the handle cannot be written.
 */
-extern uint32 forma_table_span_edit(FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, void **out_records);
+extern FormaRecordIndex forma_table_span_edit(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex first_index, void **out_records);
 
 /*
 Summary: a value snapshot of a table for constant-time access without calls.
@@ -793,9 +856,9 @@ Description:
 typedef struct FormaTableView {
   byte *const *_segments;
 
-  uint32 _shift;
-  uint32 stride;
-  uint32 count; /* slots */
+  uint32           _shift;
+  uint32           stride;
+  FormaRecordIndex count; /* slots */
 } FormaTableView;
 
 /*
@@ -805,11 +868,14 @@ Errors: NULL handle asserts.
 extern FormaTableView forma_table_view_get(const FormaHandle *handle, FormaTypeDefinitionID type);
 
 /* Summary: the address of slot index in a view; index must be below its count. */
-static NEXUS_MAYBE_UNUSED const void *forma_table_view_record_get(FormaTableView view, uint32 index) {
-  uint32 group   = (index >> view._shift) + 1U;
-  uint32 segment = 31U - nexus_bits_uint32_leading_zeros(group);
+static NEXUS_MAYBE_UNUSED const void *forma_table_view_record_get(FormaTableView view, FormaRecordIndex index) {
+#ifdef FORMA_INDEX_64
+  uint32 segment = 63U - nexus_bits_uint64_leading_zeros((index >> view._shift) + 1U);
+#else
+  uint32 segment = 31U - nexus_bits_uint32_leading_zeros((index >> view._shift) + 1U);
+#endif
 
-  return view._segments[segment] + ((uint_large)(index - (((1U << segment) - 1U) << view._shift)) * view.stride);
+  return view._segments[segment] + ((uint_large)(index - ((((FormaRecordIndex)1U << segment) - 1U) << view._shift)) * view.stride);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -966,8 +1032,8 @@ Description: unbound fields take their defaults; bound text is copied in.
 Errors: as forma_table_record_append and forma_string_set.
 Complexity: O(count times record size).
 */
-extern NexusError *forma_transform_records_import(const FormaTransform *transform, FormaHandle *handle, const void *structs, uint32 count,
-                                                  uint32 *out_first_index);
+extern NexusError *forma_transform_records_import(const FormaTransform *transform, FormaHandle *handle, const void *structs, FormaRecordIndex count,
+                                                  FormaRecordIndex *out_first_index);
 
 /*
 Summary: copies consecutive live records out into client structs.
@@ -976,8 +1042,8 @@ Description:
   Unbound bytes of each struct are left as they were.
 Errors: returns GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND for a removed or missing record.
 */
-extern NexusError *forma_transform_records_export(const FormaTransform *transform, const FormaHandle *handle, uint32 first_index, uint32 count,
-                                                  void *out_structs);
+extern NexusError *forma_transform_records_export(const FormaTransform *transform, const FormaHandle *handle, FormaRecordIndex first_index,
+                                                  FormaRecordIndex count, void *out_structs);
 
 /* -------------------------------------------------------------------------- */
 /* VERIFY                                                                     */
@@ -1004,9 +1070,15 @@ forma_parser_declarations_register; the compiler ignores the facts they state.
 #define FORMA_UNIT(text)
 #define FORMA_RANGE(minimum, maximum)
 #define FORMA_STRICT
+#define FORMA_ALIGNMENT_1 uint8
+#define FORMA_ALIGNMENT_2 uint16
+#define FORMA_ALIGNMENT_4 uint32
+#define FORMA_ALIGNMENT_8 uint64
+/* A union, so that C gives the type the alignment declared; size is a multiple of it. */
 #define FORMA_OPAQUE(name, size, alignment)                                                                                                          \
-  typedef struct name {                                                                                                                              \
-    byte bytes[size];                                                                                                                                \
+  typedef union name {                                                                                                                               \
+    byte                        bytes[(size)];                                                                                                       \
+    FORMA_ALIGNMENT_##alignment forma_alignment;                                                                                                     \
   } name
 #define FORMA_LIST(type) FormaList
 #define FORMA_REF(type)  FormaReference

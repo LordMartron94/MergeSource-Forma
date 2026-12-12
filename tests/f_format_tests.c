@@ -29,7 +29,7 @@ static void f_test_round_trip(FormaRuntime *runtime, const FTestWorld *world) {
   F_TEST_OK(forma_format_read(runtime, text, &read));
   if (read != NULL) {
     FormaTypeDefinitionID root  = 0U;
-    uint32                index = 0U;
+    FormaRecordIndex index = 0U;
 
     F_TEST_REQUIRE(forma_table_record_count_get(read, world->agent) == 38U);
     F_TEST_REQUIRE(!forma_table_record_is_live(read, world->agent, 3U));
@@ -73,7 +73,7 @@ static void f_test_values(FormaRuntime *runtime) {
   FormaTypeDefinitionID    edge;
   const byte              *record;
   byte                    *written;
-  uint32                   index = 0U;
+  FormaRecordIndex index = 0U;
   const char              *text;
 
   F_TEST_OK(forma_parser_declarations_register(
@@ -133,7 +133,7 @@ static void f_test_numbers(FormaRuntime *runtime) {
   byte                    *record;
   char                    *words;
   uint32                   offset;
-  uint32                   index = 0U;
+  FormaRecordIndex index = 0U;
   uint32                   i;
   uint32                   j;
   const char              *text;

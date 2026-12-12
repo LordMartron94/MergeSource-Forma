@@ -352,7 +352,19 @@ static void f_benchmark_forma(EchoRuntime *echo, const Particle *source, const u
   f_benchmark_check(forma_parser_declarations_register(changed, "struct Particle { uint32_t identifier; float position[3]; float velocity[3]; "
                                                                 "uint8_t alive; double energy; float mass FORMA_DEFAULT(1); };"));
   NEXUS_PROGRAM_ASSERT_ALWAYS(forma_runtime_type_definition_id_find(changed, "Particle", &later), "Particle is registered");
-  f_benchmark_open(changed, "open a file of an older type", "Forma", path.buffer, FVL_FULL, 0U);
+  {
+    const FormaOpenDescriptor read  = {FOM_READ, FVL_FULL, FALSE};
+    FormaHandle              *older = NULL;
+
+    /* A table converts when first used, so the first record is read too. */
+    F_BENCHMARK_TIME(
+        "open a file of an older type", "Forma", (void)0,
+        {
+          f_benchmark_check(forma_handle_open(changed, path.buffer, &read, &older));
+          NEXUS_PROGRAM_ASSERT_ALWAYS(forma_table_record_get(older, later, 0U) != NULL, "the records convert");
+        },
+        forma_handle_destroy(older));
+  }
   forma_runtime_destroy(changed);
 
   handle = f_benchmark_document_build(runtime, type, source);

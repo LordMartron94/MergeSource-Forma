@@ -13,7 +13,7 @@ static void f_test_round_trip(FormaRuntime *runtime, const FTestWorld *world) {
   FormaHandle        *handle;
   FormaHandle        *second;
   uint32              i;
-  uint32              index;
+  FormaRecordIndex index;
 
   handle = forma_handle_create(runtime);
   F_TEST_FAILS(forma_handle_commit(handle), GLOBAL_FORMA_HANDLE_NO_PATH);
@@ -191,7 +191,7 @@ static void f_test_bulk(FormaRuntime *runtime) {
   const void           *run;
   FormaTypeDefinitionID point;
   FormaTypeDefinitionID labelled;
-  uint32                first = 0U;
+  FormaRecordIndex first = 0U;
   uint32                seen  = 0U;
   uint32                count;
   uint32                i;
@@ -261,7 +261,7 @@ static void f_test_reuse(FormaRuntime *runtime) {
   FormaTypeDefinitionID wide;
   FormaHandle          *handle;
   FormaField            key;
-  uint32                index = 0U;
+  FormaRecordIndex index = 0U;
   uint32                shape;
   uint32                i;
 

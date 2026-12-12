@@ -11,6 +11,12 @@ target_link_libraries(forma
     PUBLIC Nexus::Nexus Echo::Echo
 )
 
+# Record numbers and links are 32-bit unless a program needs tables past two billion records.
+option(FORMA_INDEX_64 "Build Forma with 64-bit record numbers and links" OFF)
+if(FORMA_INDEX_64)
+    target_compile_definitions(forma PUBLIC FORMA_INDEX_64)
+endif()
+
 add_executable(forma_codegen tools/forma_codegen.c)
 target_link_libraries(forma_codegen PRIVATE MergeSource::Options Forma::Forma)
 
@@ -62,6 +68,26 @@ if(BUILD_TESTING)
         set_tests_properties(${forma_test_target} PROPERTIES TIMEOUT 120)
     endforeach()
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/swapped")
+
+    # The other record number width, so both builds are exercised whichever one forma is.
+    add_library(forma_wide STATIC ${forma_sources})
+    target_include_directories(forma_wide PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(forma_wide PUBLIC FORMA_INDEX_64)
+    target_link_libraries(forma_wide
+        PRIVATE MergeSource::Options
+        PUBLIC Nexus::Nexus Echo::Echo
+    )
+    foreach(forma_test handle evolution journal format parser fuzz)
+        set(forma_test_target "forma_wide_${forma_test}_tests")
+        add_executable(${forma_test_target} "tests/f_${forma_test}_tests.c")
+        target_link_libraries(${forma_test_target} PRIVATE MergeSource::Options forma_wide)
+        target_compile_definitions(${forma_test_target}
+            PRIVATE "FORMA_TEST_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}/wide\""
+        )
+        add_test(NAME ${forma_test_target} COMMAND ${forma_test_target})
+        set_tests_properties(${forma_test_target} PROPERTIES TIMEOUT 120)
+    endforeach()
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/wide")
 
     # The generated header is made at build time from the sample, then compiled and used.
     set(forma_sample "${CMAKE_CURRENT_SOURCE_DIR}/tests/f_codegen_sample.h")

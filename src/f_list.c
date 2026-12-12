@@ -17,8 +17,8 @@ static FormaTypeDefinitionID f_list_element_get(const FormaHandle *handle, Forma
 }
 
 /* The elements of a list whose count fits its block, or NULL. */
-static byte *f_list_data_find(const FormaHandle *handle, uint32 element_size, FormaList list, uint32 *out_capacity) {
-  uint32 capacity;
+static byte *f_list_data_find(const FormaHandle *handle, uint32 element_size, FormaList list, uint64 *out_capacity) {
+  uint64 capacity;
   byte  *data = forma_storage_block_get(handle, list._block, &capacity);
 
   if (data == NULL || element_size == 0U || list.count > capacity / element_size) {
@@ -32,7 +32,7 @@ static byte *f_list_data_find(const FormaHandle *handle, uint32 element_size, Fo
 
 const void *forma_list_get(const FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList list) {
   FormaTypeDefinitionID element = f_list_element_get(handle, list_type);
-  uint32                capacity;
+  uint64                capacity;
 
   return list.count == 0U ? NULL : f_list_data_find(handle, forma_runtime_type_get(handle->runtime, element)->size, list, &capacity);
 }
@@ -40,7 +40,7 @@ const void *forma_list_get(const FormaHandle *handle, FormaTypeDefinitionID list
 void *forma_list_edit(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList list) {
   FormaTypeDefinitionID element = f_list_element_get(handle, list_type);
   uint32                size    = forma_runtime_type_get(handle->runtime, element)->size;
-  uint32                capacity;
+  uint64                capacity;
   byte                 *data;
 
   if (!handle->writable || list.count == 0U) {
@@ -49,7 +49,7 @@ void *forma_list_edit(FormaHandle *handle, FormaTypeDefinitionID list_type, Form
 
   data = f_list_data_find(handle, size, list, &capacity);
   if (data != NULL) {
-    forma_storage_dirty_mark(handle, (uint64)list._block * F_HEAP_UNIT, ((uint64)list.count * size) + 8U);
+    forma_storage_dirty_mark(handle, list._block * F_HEAP_UNIT, ((uint64)list.count * size) + 8U);
   }
 
   return data;
@@ -62,8 +62,8 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
   byte                             *data;
   byte                             *grown;
   uint32                            size;
-  uint32                            capacity;
-  uint32                            block;
+  uint64                            capacity;
+  uint64                            block;
   uint32                            old_count;
   uint32                            i;
 
@@ -101,7 +101,7 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
       list->_block = 0U;
     } else {
       nexus_memory_bytes_clear(data + ((uint_large)count * size), (uint_large)(old_count - count) * size);
-      forma_storage_dirty_mark(handle, (uint64)list->_block * F_HEAP_UNIT, ((uint64)old_count * size) + 8U);
+      forma_storage_dirty_mark(handle, list->_block * F_HEAP_UNIT, ((uint64)old_count * size) + 8U);
     }
 
     list->count = count;
@@ -113,8 +113,8 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
     uint64 wanted = (uint64)count * size;
 
     /* At least doubling keeps repeated appends amortized constant. */
-    if (data != NULL && wanted < (uint64)capacity * 2U) {
-      wanted = (uint64)capacity * 2U;
+    if (data != NULL && wanted < capacity * 2U) {
+      wanted = capacity * 2U;
     }
 
     error = forma_storage_block_allocate(handle, wanted, &block, &grown);
@@ -123,7 +123,8 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
     }
 
     if (old_count > 0U) {
-      nexus_memory_bytes_copy(data, grown, (uint_large)old_count * size);
+      /* A damaged heap can hand out room that overlaps the old block. */
+      nexus_memory_bytes_move(data, grown, (uint_large)old_count * size);
     }
 
     /* The elements moved, so only the old block goes back. */
@@ -147,7 +148,7 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
   }
 
   list->count = count;
-  forma_storage_dirty_mark(handle, (uint64)list->_block * F_HEAP_UNIT, ((uint64)count * size) + 8U);
+  forma_storage_dirty_mark(handle, list->_block * F_HEAP_UNIT, ((uint64)count * size) + 8U);
 
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }

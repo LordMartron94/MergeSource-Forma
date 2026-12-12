@@ -7,13 +7,13 @@ static NexusError *f_table_read_only_error(void) {
   return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_READ_ONLY, "the document is open for reading");
 }
 
-static NexusError *f_table_missing_error(uint32 index) {
-  return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %u", index);
+static NexusError *f_table_missing_error(FormaRecordIndex index) {
+  return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %llu", (unsigned long long)index);
 }
 
 /* The address of a live record and where it is, or NULL. */
-static byte *f_table_record_find(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 index, FormaTable **out_table, uint32 *out_segment,
-                                 uint32 *out_local) {
+static byte *f_table_record_find(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index, FormaTable **out_table,
+                                 uint32 *out_segment, FormaRecordIndex *out_local) {
   FormaTable *table = forma_storage_table_find(handle, type);
   byte       *record;
 
@@ -33,7 +33,7 @@ static byte *f_table_record_find(const FormaHandle *handle, FormaTypeDefinitionI
 }
 
 /* Sets or clears the live bit of a slot and marks the word changed. */
-static void f_table_live_set(FormaHandle *handle, const FormaTable *table, uint32 segment, uint32 local, boolean live) {
+static void f_table_live_set(FormaHandle *handle, const FormaTable *table, uint32 segment, FormaRecordIndex local, boolean live) {
   uint64 *bits = forma_storage_table_live_bits(table, segment);
   uint64  bit  = (uint64)1U << (local % 64U);
 
@@ -43,12 +43,12 @@ static void f_table_live_set(FormaHandle *handle, const FormaTable *table, uint3
 }
 
 /* The lowest removed slot; the caller knows there is one. */
-static uint32 f_table_free_slot_find(const FormaTable *table) {
-  uint32 slot = table->free_hint;
+static FormaRecordIndex f_table_free_slot_find(const FormaTable *table) {
+  FormaRecordIndex slot = table->free_hint;
 
   while (slot < table->slot_count) {
-    uint32        segment;
-    uint32        local;
+    uint32           segment;
+    FormaRecordIndex local;
     const uint64 *bits;
     uint64        capacity;
     uint64        free_bits;
@@ -65,12 +65,12 @@ static uint32 f_table_free_slot_find(const FormaTable *table) {
 
     /* Whole words of live records are skipped at once. */
     if (free_bits != 0U) {
-      uint32 found = slot + nexus_bits_uint64_trailing_zeros(free_bits);
+      FormaRecordIndex found = slot + nexus_bits_uint64_trailing_zeros(free_bits);
 
       return found < table->slot_count ? found : table->slot_count;
     }
 
-    slot += capacity < 64U ? (uint32)capacity - local : 64U - (local % 64U);
+    slot += (FormaRecordIndex)(capacity < 64U ? capacity - local : 64U - (local % 64U));
   }
 
   return table->slot_count;
@@ -85,8 +85,16 @@ static NEXUS_MAYBE_UNUSED boolean f_table_storage_is_clear(const FormaRuntime *r
     return TRUE;
   }
 
-  if (definition->representation == FFR_TEXT || definition->representation == FFR_LIST) {
-    return (boolean)(((const uint32 *)(const void *)value)[0] == 0U && ((const uint32 *)(const void *)value)[1] == 0U);
+  if (definition->representation == FFR_TEXT) {
+    const FormaText *text = (const FormaText *)(const void *)value;
+
+    return (boolean)(text->_block == 0U && text->length == 0U);
+  }
+
+  if (definition->representation == FFR_LIST) {
+    const FormaList *list = (const FormaList *)(const void *)value;
+
+    return (boolean)(list->_block == 0U && list->count == 0U);
   }
 
   if (definition->representation == FFR_ARRAY) {
@@ -120,13 +128,13 @@ static NEXUS_MAYBE_UNUSED boolean f_table_storage_is_clear(const FormaRuntime *r
   return TRUE;
 }
 
-NexusError *forma_table_record_append(FormaHandle *handle, FormaTypeDefinitionID type, uint32 *out_index) {
-  FormaTable *table;
-  NexusError *error;
-  byte       *record;
-  uint32      slot;
-  uint32      segment;
-  uint32      local;
+NexusError *forma_table_record_append(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex *out_index) {
+  FormaTable      *table;
+  NexusError      *error;
+  byte            *record;
+  FormaRecordIndex slot;
+  uint32           segment;
+  FormaRecordIndex local;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(out_index != NULL, "out_index must not be NULL");
@@ -148,7 +156,7 @@ NexusError *forma_table_record_append(FormaHandle *handle, FormaTypeDefinitionID
   }
 
   if (slot == table->slot_count) {
-    if (slot >= INT32_MAX_VAL) {
+    if (slot >= F_TABLE_SLOTS_MAX) {
       return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CAPACITY, "the table is full");
     }
 
@@ -180,14 +188,15 @@ NexusError *forma_table_record_append(FormaHandle *handle, FormaTypeDefinitionID
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionID type, const void *records, uint32 count, uint32 *out_first_index) {
+NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionID type, const void *records, FormaRecordIndex count,
+                                       FormaRecordIndex *out_first_index) {
   const FormaRuntimeTypeDefinition *definition;
   const byte                       *source = (const byte *)records;
   FormaTable                       *table;
   NexusError                       *error;
-  uint32                            slot;
-  uint32                            done;
-  uint32                            i;
+  FormaRecordIndex                  slot;
+  FormaRecordIndex                  done;
+  FormaRecordIndex                  i;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(records != NULL, "records must not be NULL");
@@ -211,8 +220,8 @@ NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionI
     }
   }
 
-  if (count > INT32_MAX_VAL - table->slot_count) {
-    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CAPACITY, "the table cannot take %u more records", count);
+  if (count > F_TABLE_SLOTS_MAX - table->slot_count) {
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CAPACITY, "the table cannot take %llu more records", (unsigned long long)count);
   }
 
   error = forma_storage_table_reserve(handle, table, table->slot_count + count);
@@ -224,22 +233,22 @@ NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionI
   slot             = table->slot_count;
 
   for (done = 0U; done < count;) {
-    uint64 *bits;
-    byte   *target;
-    uint32  segment;
-    uint32  local;
-    uint32  run;
+    uint64          *bits;
+    byte            *target;
+    uint32           segment;
+    FormaRecordIndex local;
+    FormaRecordIndex run;
 
     target = forma_storage_table_slot(table, slot, &segment, &local);
-    run    = (uint32)(((uint64)1U << (table->shift + segment)) - local);
+    run    = (FormaRecordIndex)(((uint64)1U << (table->shift + segment)) - local);
     run    = run > count - done ? count - done : run;
 
     nexus_memory_bytes_copy(source + ((uint_large)done * table->stride), target, (uint_large)run * table->stride);
 
     bits = forma_storage_table_live_bits(table, segment);
     for (i = local; i < local + run;) {
-      uint32 offset = i % 64U;
-      uint32 length = 64U - offset < local + run - i ? 64U - offset : local + run - i;
+      uint32 offset = (uint32)(i % 64U);
+      uint32 length = 64U - offset < local + run - i ? 64U - offset : (uint32)(local + run - i);
 
       bits[i / 64U] |= (length == 64U ? ~(uint64)0U : (((uint64)1U << length) - 1U)) << offset;
       i += length;
@@ -259,10 +268,10 @@ NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionI
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefinitionID type, uint32 count, uint32 *out_first_index) {
-  FormaTable *table;
-  NexusError *error;
-  uint32      i;
+NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex count, FormaRecordIndex *out_first_index) {
+  FormaTable      *table;
+  NexusError      *error;
+  FormaRecordIndex i;
 
   if (!handle->writable) {
     return f_table_read_only_error();
@@ -273,8 +282,8 @@ NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefinitionID 
     return error;
   }
 
-  if (count > INT32_MAX_VAL - table->slot_count) {
-    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CAPACITY, "the table cannot take %u more records", count);
+  if (count > F_TABLE_SLOTS_MAX - table->slot_count) {
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CAPACITY, "the table cannot take %llu more records", (unsigned long long)count);
   }
 
   error = forma_storage_table_reserve(handle, table, table->slot_count + count);
@@ -285,9 +294,9 @@ NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefinitionID 
   *out_first_index = table->slot_count;
 
   for (i = 0U; i < count; i++) {
-    byte  *record;
-    uint32 segment;
-    uint32 local;
+    byte            *record;
+    uint32           segment;
+    FormaRecordIndex local;
 
     record = forma_storage_table_slot(table, table->slot_count, &segment, &local);
     error  = forma_storage_value_initialize(handle, table->type, record);
@@ -304,10 +313,11 @@ NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefinitionID 
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-NexusError *forma_table_records_copy(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, uint32 count, void *out_records) {
-  FormaTable *table;
-  byte       *target = (byte *)out_records;
-  uint32      done;
+NexusError *forma_table_records_copy(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex first_index, FormaRecordIndex count,
+                                     void *out_records) {
+  FormaTable      *table;
+  byte            *target = (byte *)out_records;
+  FormaRecordIndex done;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(out_records != NULL, "out_records must not be NULL");
@@ -319,8 +329,8 @@ NexusError *forma_table_records_copy(const FormaHandle *handle, FormaTypeDefinit
   }
 
   for (done = 0U; done < count;) {
-    const void *run_start;
-    uint32      run = forma_table_span_get(handle, type, first_index + done, &run_start);
+    const void      *run_start;
+    FormaRecordIndex run = forma_table_span_get(handle, type, first_index + done, &run_start);
 
     run = run > count - done ? count - done : run;
     nexus_memory_bytes_copy(run_start, target + ((uint_large)done * table->stride), (uint_large)run * table->stride);
@@ -330,11 +340,11 @@ NexusError *forma_table_records_copy(const FormaHandle *handle, FormaTypeDefinit
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-NexusError *forma_table_record_remove(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index) {
-  FormaTable *table;
-  byte       *record;
-  uint32      segment;
-  uint32      local;
+NexusError *forma_table_record_remove(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index) {
+  FormaTable      *table;
+  byte            *record;
+  uint32           segment;
+  FormaRecordIndex local;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
@@ -362,21 +372,21 @@ NexusError *forma_table_record_remove(FormaHandle *handle, FormaTypeDefinitionID
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-const void *forma_table_record_get(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 index) {
-  FormaTable *table;
-  uint32      segment;
-  uint32      local;
+const void *forma_table_record_get(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index) {
+  FormaTable      *table;
+  uint32           segment;
+  FormaRecordIndex local;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
   return f_table_record_find(handle, type, index, &table, &segment, &local);
 }
 
-void *forma_table_record_edit(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index) {
-  FormaTable *table;
-  byte       *record;
-  uint32      segment;
-  uint32      local;
+void *forma_table_record_edit(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index) {
+  FormaTable      *table;
+  byte            *record;
+  uint32           segment;
+  FormaRecordIndex local;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
@@ -392,35 +402,35 @@ void *forma_table_record_edit(FormaHandle *handle, FormaTypeDefinitionID type, u
   return record;
 }
 
-boolean forma_table_record_is_live(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 index) {
+boolean forma_table_record_is_live(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index) {
   return (boolean)(forma_table_record_get(handle, type, index) != NULL);
 }
 
-uint32 forma_table_slot_count_get(const FormaHandle *handle, FormaTypeDefinitionID type) {
-  FormaTable *table;
+FormaRecordIndex forma_table_slot_count_get(const FormaHandle *handle, FormaTypeDefinitionID type) {
+  const FormaTable *table;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
-  table = forma_storage_table_find(handle, type);
+  table = forma_storage_table_peek(handle, type);
 
   return table == NULL ? 0U : table->slot_count;
 }
 
-uint32 forma_table_record_count_get(const FormaHandle *handle, FormaTypeDefinitionID type) {
-  FormaTable *table;
+FormaRecordIndex forma_table_record_count_get(const FormaHandle *handle, FormaTypeDefinitionID type) {
+  const FormaTable *table;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
 
-  table = forma_storage_table_find(handle, type);
+  table = forma_storage_table_peek(handle, type);
 
   return table == NULL ? 0U : table->record_count;
 }
 
-uint32 forma_table_span_get(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, const void **out_records) {
-  FormaTable *table;
-  uint64      run;
-  uint32      segment;
-  uint32      local;
+FormaRecordIndex forma_table_span_get(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex first_index, const void **out_records) {
+  FormaTable      *table;
+  uint64           run;
+  uint32           segment;
+  FormaRecordIndex local;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(out_records != NULL, "out_records must not be NULL");
@@ -436,15 +446,15 @@ uint32 forma_table_span_get(const FormaHandle *handle, FormaTypeDefinitionID typ
   *out_records = forma_storage_table_slot(table, first_index, &segment, &local);
   run          = ((uint64)1U << (table->shift + segment)) - local;
 
-  return run > table->slot_count - first_index ? table->slot_count - first_index : (uint32)run;
+  return run > table->slot_count - first_index ? table->slot_count - first_index : (FormaRecordIndex)run;
 }
 
-uint32 forma_table_span_edit(FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, void **out_records) {
-  FormaTable *table;
-  const void *records;
-  uint32      run;
-  uint32      segment;
-  uint32      local;
+FormaRecordIndex forma_table_span_edit(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex first_index, void **out_records) {
+  FormaTable      *table;
+  const void      *records;
+  FormaRecordIndex run;
+  uint32           segment;
+  FormaRecordIndex local;
 
   NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(out_records != NULL, "out_records must not be NULL");

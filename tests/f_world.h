@@ -43,12 +43,13 @@ typedef struct FTestWorld {
   uint32 payload_offset; /* of a variant within the union */
 } FTestWorld;
 
-static NEXUS_MAYBE_UNUSED FTestWorld f_test_world_register(FormaRuntime *runtime) {
+/* Registers a version of the shared types; every version keeps the names used here. */
+static NEXUS_MAYBE_UNUSED FTestWorld f_test_world_register_source(FormaRuntime *runtime, const char *source) {
   FormaTypeDefinition definition;
   FTestWorld          world;
 
   nexus_memory_bytes_clear(&world, NEXUS_SIZEOF(world));
-  F_TEST_OK(forma_parser_declarations_register(runtime, f_test_world_source));
+  F_TEST_OK(forma_parser_declarations_register(runtime, source));
 
   world.agent   = f_test_type(runtime, "Agent");
   world.item    = f_test_type(runtime, "Item");
@@ -81,6 +82,10 @@ static NEXUS_MAYBE_UNUSED FTestWorld f_test_world_register(FormaRuntime *runtime
   return world;
 }
 
+static NEXUS_MAYBE_UNUSED FTestWorld f_test_world_register(FormaRuntime *runtime) {
+  return f_test_world_register_source(runtime, f_test_world_source);
+}
+
 #define F_TEST_TEXT(record, field) ((FormaText *)forma_field_pointer_get((record), (field)))
 #define F_TEST_LIST(record, field) ((FormaList *)forma_field_pointer_get((record), (field)))
 
@@ -89,11 +94,11 @@ static NEXUS_MAYBE_UNUSED void f_test_world_fill(FormaHandle *handle, const FTes
   uint32 i;
 
   for (i = 0U; i < count; i++) {
-    char   text[64];
-    byte  *agent;
-    void  *element;
-    uint32 index = 0U;
-    uint32 j;
+    char             text[64];
+    byte            *agent;
+    void            *element;
+    FormaRecordIndex index = 0U;
+    uint32           j;
 
     F_TEST_OK(forma_table_record_append(handle, world->agent, &index));
     agent = (byte *)forma_table_record_edit(handle, world->agent, index);
@@ -121,7 +126,7 @@ static NEXUS_MAYBE_UNUSED void f_test_world_fill(FormaHandle *handle, const FTes
 
       for (k = 0U; k <= j; k++) {
         F_TEST_OK(forma_list_append(handle, world->row_list, row, &element));
-        *(int32 *)element = (int32)((index * 100U) + (j * 10U) + k);
+        *(int32 *)element = (int32)((index * 100U) + ((FormaRecordIndex)j * 10U) + k);
       }
     }
 

@@ -50,9 +50,9 @@ static NexusError *f_journal_pages_write(const FormaHandle *handle, uint64 first
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-/* Writes the runs of changed pages below limit into the file. */
-static NexusError *f_journal_dirty_write(const FormaHandle *handle, uint64 limit) {
-  uint64 page = 0U;
+/* Writes the runs of changed pages in [first, limit) into the file. */
+static NexusError *f_journal_dirty_write(const FormaHandle *handle, uint64 first, uint64 limit) {
+  uint64 page = first;
 
   while (page < limit) {
     NexusError *error;
@@ -97,6 +97,12 @@ static NexusError *f_journal_record(const FormaHandle *handle, NexusFileHandle *
   for (page = 0U; page < limit; page++) {
     byte       *entry = batch + ((uint_large)filled * F_JOURNAL_ENTRY_SIZE);
     const byte *memory;
+
+    /* A large document is mostly unchanged, so whole clear words are stepped over. */
+    if (page % 64U == 0U && handle->dirty[page / 64U] == 0U) {
+      page += 63U;
+      continue;
+    }
 
     if (!f_journal_page_is_dirty(handle, page)) {
       continue;
@@ -177,9 +183,21 @@ NexusError *forma_journal_commit(FormaHandle *handle, uint64 new_size) {
   uint64           committed_pages = handle->committed_size / F_PAGE_SIZE;
   boolean          existed         = FALSE;
 
-  /* Pages past the committed end are invisible until the header says otherwise, so they go straight in. */
+  /*
+  Pages past the committed end are invisible until the header says otherwise, so they go straight in.
+  Whatever a failed commit left there is cut off first: the new end is then a hole, which reads as
+  zeros and takes no space, and only changed pages need writing into it.
+  */
   if (new_size > handle->committed_size) {
-    error = f_journal_pages_write(handle, committed_pages, new_size / F_PAGE_SIZE);
+    error = nexus_filesystem_file_resize(handle->file, (uint_large)handle->committed_size);
+    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+      error = nexus_filesystem_file_resize(handle->file, (uint_large)new_size);
+    }
+
+    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+      error = f_journal_dirty_write(handle, committed_pages, new_size / F_PAGE_SIZE);
+    }
+
     if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
       error = nexus_filesystem_file_sync(handle->file);
     }
@@ -218,7 +236,7 @@ NexusError *forma_journal_commit(FormaHandle *handle, uint64 new_size) {
   }
 
   /* The commit is durable from here: applying it can be repeated by recovery. */
-  error = f_journal_dirty_write(handle, committed_pages);
+  error = f_journal_dirty_write(handle, 0U, committed_pages);
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     error = nexus_filesystem_file_sync(handle->file);
   }

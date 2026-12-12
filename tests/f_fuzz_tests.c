@@ -5,14 +5,33 @@
 #include "./f_world.h"
 
 /*
-Opens damaged documents. Every one must be refused or yield a document that can be read and
-changed without fault. Checksums are repaired after the damage, so it reaches the parsers.
+Opens damaged documents, in turn three ways. With full verification every one must be refused or yield
+a document that can be read and changed without error. With the structure check alone, and again with
+changed types so that tables are converted on first use, operations may fail but never fault.
+Checksums are repaired after the damage, so it reaches the parsers.
 */
 
 #define F_TEST_PAGE       4096U
 #define F_TEST_ITERATIONS 20000U
 
 static uint64 f_test_seed = 0x5EED0F0A2D15C0DEULL;
+
+/* The shared types as a later program might have them: most of what a document holds has to convert. */
+static const char *const f_test_later_source = "enum Mood { CALM, ALERT = 4, TIRED };\n"
+                                               "struct Item { char *name; double weight; uint16_t uses FORMA_DEFAULT(3); };\n"
+                                               "union Payload { char *words; int64_t number; struct Item item; };\n"
+                                               "struct Agent {\n"
+                                               "  uint64_t id;\n"
+                                               "  char *name FORMA_DEFAULT(\"nobody\");\n"
+                                               "  enum Mood mood;\n"
+                                               "  bool awake FORMA_DEFAULT(true);\n"
+                                               "  float position[4];\n"
+                                               "  list<struct Item> items;\n"
+                                               "  list<list<int64_t>> rows;\n"
+                                               "  ref<Agent> friend_of;\n"
+                                               "  union Payload payload;\n"
+                                               "  char *note FORMA_DEFAULT(\"fresh\");\n"
+                                               "};\n";
 
 static uint32 f_test_random(uint32 below) {
   return (uint32)(nexus_random_splitmix64_next(&f_test_seed) % below);
@@ -100,7 +119,7 @@ static void f_test_use(FormaHandle *handle, const FTestWorld *world) {
   }
 
   for (i = 0U; i < 6U; i++) {
-    uint32 index = 0U;
+    FormaRecordIndex index = 0U;
 
     if (forma_table_record_append(handle, world->agent, &index)->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
       byte *agent = (byte *)forma_table_record_edit(handle, world->agent, index);
@@ -112,65 +131,100 @@ static void f_test_use(FormaHandle *handle, const FTestWorld *world) {
   }
 }
 
+typedef enum FTestMode {
+  FTM_FULL,
+  FTM_STRUCTURE,
+  FTM_CONVERTING,
+
+  FTM_COUNT
+} FTestMode;
+
+/* A runtime with its version of the shared types, remade when a document has added types of its own. */
+typedef struct FTestProgram {
+  FTestRuntime test;
+  FTestWorld   world;
+  const char  *source;
+  uint16       types;
+} FTestProgram;
+
+static FTestProgram f_test_program_create(const char *source) {
+  FTestProgram program;
+
+  program.test   = f_test_runtime_create();
+  program.world  = f_test_world_register_source(program.test.runtime, source);
+  program.source = source;
+  program.types  = forma_runtime_type_definition_count_get(program.test.runtime);
+
+  return program;
+}
+
 int main(void) {
-  FTestRuntime test  = f_test_runtime_create();
-  FTestWorld   world = f_test_world_register(test.runtime);
+  FTestProgram now   = f_test_program_create(f_test_world_source);
+  FTestProgram later = f_test_program_create(f_test_later_source);
   FormaHandle *handle;
   uint_large   size;
   byte        *image;
   byte        *damaged;
-  uint32       accepted = 0U;
-  uint16       types;
+  uint32       accepted[FTM_COUNT] = {0U, 0U, 0U};
   uint32       i;
 
-  handle = forma_handle_create(test.runtime);
-  f_test_world_fill(handle, &world, 60U);
-  F_TEST_OK(forma_table_record_remove(handle, world.agent, 9U));
-  F_TEST_OK(forma_table_record_remove(handle, world.agent, 14U));
-  F_TEST_OK(forma_handle_root_set(handle, world.agent, 1U));
+  handle = forma_handle_create(now.test.runtime);
+  f_test_world_fill(handle, &now.world, 60U);
+  F_TEST_OK(forma_table_record_remove(handle, now.world.agent, 9U));
+  F_TEST_OK(forma_table_record_remove(handle, now.world.agent, 14U));
+  F_TEST_OK(forma_handle_root_set(handle, now.world.agent, 1U));
   size  = forma_handle_image_size_get(handle);
   image = (byte *)nexus_memory_allocate(size);
   forma_handle_image_write(handle, image);
   forma_handle_destroy(handle);
   damaged = (byte *)nexus_memory_allocate(size);
-  types   = forma_runtime_type_definition_count_get(test.runtime);
 
   for (i = 0U; i < F_TEST_ITERATIONS; i++) {
-    FormaHandle *opened = NULL;
+    FTestMode           mode       = (FTestMode)(i % (uint32)FTM_COUNT);
+    FTestProgram       *program    = mode == FTM_CONVERTING ? &later : &now;
+    FormaOpenDescriptor descriptor = {FOM_READ, FVL_STRUCTURE, TRUE};
+    FormaHandle        *opened     = NULL;
 
     /* Refused documents leave their errors pooled. */
     nexus_program_errors_pool_reset();
 
     /* A document may name types of its own, which opening registers. */
-    if (forma_runtime_type_definition_count_get(test.runtime) != types) {
-      f_test_runtime_destroy(test);
-      test  = f_test_runtime_create();
-      world = f_test_world_register(test.runtime);
+    if (forma_runtime_type_definition_count_get(program->test.runtime) != program->types) {
+      const char *source = program->source;
+
+      f_test_runtime_destroy(program->test);
+      *program = f_test_program_create(source);
     }
 
     nexus_memory_bytes_copy(image, damaged, size);
     f_test_damage(damaged, size);
+    descriptor.verification = mode == FTM_FULL ? FVL_FULL : FVL_STRUCTURE;
 
-    if (forma_handle_open_image(test.runtime, damaged, size, NULL, &opened)->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    if (forma_handle_open_image(program->test.runtime, damaged, size, &descriptor, &opened)->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
       F_TEST_REQUIRE(opened == NULL);
       continue;
     }
 
-    accepted++;
+    accepted[mode]++;
 
     {
       NexusStringBuilder builder = nexus_strings_string_builder_create_growable(4096U);
       NexusError        *error   = forma_format_write(opened, &builder);
 
       /* A damaged name need not be one that source text can spell. */
-      if (error->code != GLOBAL_FORMA_SOURCE_UNSUPPORTED) {
+      if (mode == FTM_FULL && error->code != GLOBAL_FORMA_SOURCE_UNSUPPORTED) {
         F_TEST_OK(error);
       }
       nexus_strings_string_builder_destroy(&builder);
     }
 
-    f_test_use(opened, &world);
-    F_TEST_OK(forma_verify_handle(opened));
+    f_test_use(opened, &program->world);
+
+    if (mode == FTM_FULL) {
+      F_TEST_OK(forma_verify_handle(opened));
+    } else {
+      (void)forma_verify_handle(opened)->code;
+    }
 
     if (f_test_failures != 0) {
       (void)nexus_stdio_stderr_write_formatted("at iteration %u\n", i);
@@ -181,11 +235,13 @@ int main(void) {
     forma_handle_destroy(opened);
   }
 
-  (void)nexus_stdio_stdout_write_formatted("accepted %u of %u\n", accepted, i);
+  (void)nexus_stdio_stdout_write_formatted("accepted %u full, %u structure, %u converting of %u\n", accepted[FTM_FULL], accepted[FTM_STRUCTURE],
+                                           accepted[FTM_CONVERTING], i);
 
   nexus_memory_deallocate(damaged);
   nexus_memory_deallocate(image);
-  f_test_runtime_destroy(test);
+  f_test_runtime_destroy(now.test);
+  f_test_runtime_destroy(later.test);
 
   return f_test_failures == 0 ? 0 : 1;
 }

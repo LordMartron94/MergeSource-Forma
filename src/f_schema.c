@@ -3,7 +3,7 @@
 #include "../forma.h"
 #include "./f_internal.h"
 
-#define F_SCHEMA_VERSION        1U
+#define F_SCHEMA_VERSION        2U
 #define F_SCHEMA_HEADER_CHECKED 64U /* bytes the header checksum covers */
 #define F_SCHEMA_MARK           '\x01'
 #define F_SCHEMA_NO_TYPE        UINT32_MAX_VAL
@@ -66,29 +66,23 @@ static void f_schema_string_write(FormaBytes *out, const char *string) {
   nexus_memory_bytes_copy(string, f_schema_extend(out, length), length);
 }
 
-/* The types a document needs, in the order it numbers them. */
+/*
+Types to be written, from one registry. A document with tables still in an older definition has two
+such sets: the program's, and the document's own, whose file indices follow the program's.
+*/
 typedef struct FormaSchemaTypes {
   const FormaRuntime *runtime;
 
-  uint32                *indices; /* by type ID */
-  FormaTypeDefinitionID *ids;     /* by file index */
+  uint32                *indices; /* file index by type ID */
+  FormaTypeDefinitionID *ids;     /* the types this set writes, in order */
   uint32                 count;
 } FormaSchemaTypes;
 
-static void f_schema_type_visit(FormaSchemaTypes *types, FormaTypeDefinitionID type) {
-  if (types->indices[type] == F_SCHEMA_NO_TYPE) {
-    types->indices[type]     = types->count;
-    types->ids[types->count] = type;
-    types->count++;
-  }
-}
-
-static void f_schema_types_collect(const FormaHandle *handle, FormaSchemaTypes *types) {
-  uint32 total = (uint32)nexus_data_slabbed_list_length_get(handle->runtime->type_definitions);
+static void f_schema_types_create(FormaSchemaTypes *types, const FormaRuntime *runtime) {
+  uint32 total = runtime->types_count;
   uint32 i;
-  uint32 j;
 
-  types->runtime = handle->runtime;
+  types->runtime = runtime;
   types->indices = (uint32 *)nexus_memory_allocate(total * NEXUS_SIZEOF(*types->indices));
   types->ids     = (FormaTypeDefinitionID *)nexus_memory_allocate(total * NEXUS_SIZEOF(*types->ids));
   types->count   = 0U;
@@ -96,40 +90,98 @@ static void f_schema_types_collect(const FormaHandle *handle, FormaSchemaTypes *
   for (i = 0U; i < total; i++) {
     types->indices[i] = F_SCHEMA_NO_TYPE;
   }
+}
 
-  for (i = 0U; i < handle->tables_capacity; i++) {
-    if (handle->tables[i] != NULL) {
-      f_schema_type_visit(types, (FormaTypeDefinitionID)i);
+static void f_schema_types_destroy(FormaSchemaTypes *types) {
+  nexus_memory_deallocate(types->indices);
+  nexus_memory_deallocate(types->ids);
+}
+
+/*
+Adds a type unless the set has it. In the document's own set (program not NULL) a type that is one of
+the program's built-ins is written as that, once.
+*/
+static void f_schema_type_visit(FormaSchemaTypes *types, FormaSchemaTypes *program, FormaTypeDefinitionID type) {
+  if (types->indices[type] != F_SCHEMA_NO_TYPE) {
+    return;
+  }
+
+  if (program != NULL) {
+    const FormaRuntimeTypeDefinition *stored = forma_runtime_type_get(types->runtime, type);
+    FormaTypeDefinitionID             builtin;
+    char                              name[F_NAME_SIZE_MAX + 32U];
+
+    forma_schema_name_get(types->runtime, type, name);
+
+    if (forma_runtime_type_definition_id_find(program->runtime, name, &builtin) && builtin < FBTD_COUNT &&
+        forma_runtime_type_get(program->runtime, builtin)->definition_kind == stored->definition_kind &&
+        forma_runtime_type_get(program->runtime, builtin)->size == stored->size) {
+      f_schema_type_visit(program, NULL, builtin);
+      types->indices[type] = program->indices[builtin];
+
+      return;
     }
   }
 
+  types->indices[type]     = types->count;
+  types->ids[types->count] = type;
+  types->count++;
+}
+
+/* Adds everything the set's types are made of. */
+static void f_schema_types_close(FormaSchemaTypes *types, FormaSchemaTypes *program) {
+  uint32 i;
+  uint32 j;
+
   /* Breadth first: the list grows while it is walked, so no recursion is needed. */
   for (i = 0U; i < types->count; i++) {
-    const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(handle->runtime, types->ids[i]);
+    const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(types->runtime, types->ids[i]);
 
     switch (definition->definition_kind) {
     case FTDK_ALIAS:
-      f_schema_type_visit(types, definition->info.alias.alias_of);
+      f_schema_type_visit(types, program, definition->info.alias.alias_of);
       break;
     case FTDK_STRUCT:
     case FTDK_UNION:
       for (j = 0U; j < definition->info.t_struct.ordered_fields_count; j++) {
-        f_schema_type_visit(types, definition->info.t_struct.ordered_fields[j].type_definition_id);
+        f_schema_type_visit(types, program, definition->info.t_struct.ordered_fields[j].type_definition_id);
       }
       break;
     case FTDK_ARRAY:
-      f_schema_type_visit(types, definition->info.array.element);
+      f_schema_type_visit(types, program, definition->info.array.element);
       break;
     case FTDK_LIST:
-      f_schema_type_visit(types, definition->info.list.element);
+      f_schema_type_visit(types, program, definition->info.list.element);
       break;
     case FTDK_REFERENCE:
-      f_schema_type_visit(types, definition->info.reference.target);
+      f_schema_type_visit(types, program, definition->info.reference.target);
       break;
     default:
       break;
     }
   }
+}
+
+/* How many marks tell this type of the document's apart from others of its name. */
+static uint32 f_schema_marks_count(const FormaSchemaTypes *program, const FormaSchemaTypes *stored, uint32 position) {
+  char                  name[F_NAME_SIZE_MAX + 32U];
+  char                  other[F_NAME_SIZE_MAX + 32U];
+  FormaTypeDefinitionID found;
+  uint32                marks = 0U;
+  uint32                i;
+
+  forma_schema_name_get(stored->runtime, stored->ids[position], name);
+
+  if (forma_runtime_type_definition_id_find(program->runtime, name, &found) && program->indices[found] != F_SCHEMA_NO_TYPE) {
+    marks = 1U;
+  }
+
+  for (i = 0U; i < position; i++) {
+    forma_schema_name_get(stored->runtime, stored->ids[i], other);
+    marks += nexus_strings_string_equals(name, other) ? 1U : 0U;
+  }
+
+  return marks;
 }
 
 static void f_schema_field_write(FormaBytes *out, const FormaStructFieldDefinition *field, uint32 type_index) {
@@ -173,12 +225,16 @@ static void f_schema_field_write(FormaBytes *out, const FormaStructFieldDefiniti
   }
 }
 
-static void f_schema_type_write(FormaBytes *out, const FormaSchemaTypes *types, FormaTypeDefinitionID type) {
+static void f_schema_type_write(FormaBytes *out, const FormaSchemaTypes *types, FormaTypeDefinitionID type, uint32 marks) {
   const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(types->runtime, type);
   char                              name[F_NAME_SIZE_MAX + 32U];
   uint32                            i;
 
-  forma_schema_name_get(types->runtime, type, name);
+  for (i = 0U; i < marks && i < F_NAME_SIZE_MAX - F_NAME_LENGTH_MAX - 2U; i++) {
+    name[i] = F_SCHEMA_MARK;
+  }
+
+  forma_schema_name_get(types->runtime, type, name + i);
 
   f_schema_u8_write(out, (uint32)definition->definition_kind);
   f_schema_string_write(out, name);
@@ -212,7 +268,9 @@ static void f_schema_type_write(FormaBytes *out, const FormaSchemaTypes *types, 
     f_schema_u32_write(out, types->indices[definition->info.list.element]);
     break;
   case FTDK_REFERENCE:
+    /* The width goes with the link, as one document can hold links of both. */
     f_schema_u32_write(out, types->indices[definition->info.reference.target]);
+    f_schema_u8_write(out, definition->size);
     break;
   case FTDK_OPAQUE:
     f_schema_u32_write(out, definition->alignment);
@@ -231,35 +289,73 @@ static uint32 f_schema_segment_find(const FormaHandle *handle, uint64 offset) {
   return i;
 }
 
+/* The table a type's records are in, with the set that describes them, or NULL. */
+static const FormaTable *f_schema_table_get(const FormaHandle *handle, uint32 type, const FormaSchemaTypes *program, const FormaSchemaTypes *stored,
+                                            uint32 *out_type_index) {
+  const FormaTable *table = handle->tables[type];
+
+  if (table != NULL) {
+    *out_type_index = program->indices[table->type];
+  } else if (handle->stored_tables != NULL && handle->stored_tables[type] != NULL) {
+    table           = handle->stored_tables[type];
+    *out_type_index = stored->indices[table->stored_type];
+  }
+
+  return table;
+}
+
 static void f_schema_write(const FormaHandle *handle, FormaBytes *out) {
-  FormaSchemaTypes types;
+  FormaSchemaTypes program;
+  FormaSchemaTypes stored;
   uint32           tables_count = 0U;
+  uint32           type_index   = 0U;
   uint32           i;
   uint32           j;
 
-  f_schema_types_collect(handle, &types);
+  f_schema_types_create(&program, handle->runtime);
+  f_schema_types_create(&stored, handle->stored_runtime != NULL ? handle->stored_runtime : handle->runtime);
 
-  f_schema_u32_write(out, types.count);
-  for (i = 0U; i < types.count; i++) {
-    f_schema_type_write(out, &types, types.ids[i]);
+  for (i = 0U; i < handle->tables_capacity; i++) {
+    if (handle->tables[i] != NULL) {
+      f_schema_type_visit(&program, NULL, (FormaTypeDefinitionID)i);
+    } else if (handle->stored_tables != NULL && handle->stored_tables[i] != NULL) {
+      f_schema_type_visit(&stored, &program, handle->stored_tables[i]->stored_type);
+    }
+  }
+
+  f_schema_types_close(&stored, &program);
+  f_schema_types_close(&program, NULL);
+
+  for (i = 0U; i < stored.count; i++) {
+    stored.indices[stored.ids[i]] = program.count + i;
+  }
+
+  f_schema_u32_write(out, program.count + stored.count);
+  for (i = 0U; i < program.count; i++) {
+    f_schema_type_write(out, &program, program.ids[i], 0U);
+  }
+
+  /* A stored type refers to its own set, whose indices are by now the file's. */
+  for (i = 0U; i < stored.count; i++) {
+    f_schema_type_write(out, &stored, stored.ids[i], f_schema_marks_count(&program, &stored, i));
   }
 
   for (i = 0U; i < handle->tables_capacity; i++) {
-    tables_count += handle->tables[i] != NULL ? 1U : 0U;
+    tables_count += f_schema_table_get(handle, i, &program, &stored, &type_index) != NULL ? 1U : 0U;
   }
 
   f_schema_u32_write(out, tables_count);
   for (i = 0U; i < handle->tables_capacity; i++) {
-    const FormaTable *table = handle->tables[i];
+    const FormaTable *table = f_schema_table_get(handle, i, &program, &stored, &type_index);
 
     if (table == NULL) {
       continue;
     }
 
-    f_schema_u32_write(out, types.indices[table->type]);
+    f_schema_u32_write(out, type_index);
     f_schema_u32_write(out, table->shift);
-    f_schema_u32_write(out, table->slot_count);
-    f_schema_u32_write(out, table->record_count);
+    f_schema_u64_write(out, table->slot_count);
+    f_schema_u64_write(out, table->record_count);
     f_schema_u32_write(out, table->segments_count);
 
     for (j = 0U; j < table->segments_count; j++) {
@@ -277,15 +373,20 @@ static void f_schema_write(const FormaHandle *handle, FormaBytes *out) {
   f_schema_u64_write(out, handle->heap_end);
   f_schema_u64_write(out, handle->heap_growth);
   for (i = 0U; i < F_HEAP_CLASSES; i++) {
-    f_schema_u32_write(out, handle->heap_free[i]);
+    f_schema_u64_write(out, handle->heap_free[i]);
+  }
+
+  type_index = 0U;
+  if (handle->has_root) {
+    (void)f_schema_table_get(handle, handle->root_type, &program, &stored, &type_index);
   }
 
   f_schema_u8_write(out, handle->has_root);
-  f_schema_u32_write(out, handle->has_root ? types.indices[handle->root_type] : 0U);
-  f_schema_u32_write(out, handle->has_root ? handle->root_index : 0U);
+  f_schema_u32_write(out, type_index);
+  f_schema_u64_write(out, handle->has_root ? handle->root_index : 0U);
 
-  nexus_memory_deallocate(types.indices);
-  nexus_memory_deallocate(types.ids);
+  f_schema_types_destroy(&program);
+  f_schema_types_destroy(&stored);
 }
 
 NexusError *forma_schema_seal(FormaHandle *handle) {
@@ -345,6 +446,11 @@ NexusError *forma_schema_seal(FormaHandle *handle) {
 /* ---------------------------------------------------------------------------- */
 /* READING                                                                      */
 /* ---------------------------------------------------------------------------- */
+
+void forma_schema_header_identify(byte *page, uint64 identifier) {
+  nexus_bits_uint64_to_bytes_lsb(page + 16, identifier);
+  nexus_bits_uint64_to_bytes_lsb(page + F_SCHEMA_HEADER_CHECKED, nexus_hash_xxh3_64(page, F_SCHEMA_HEADER_CHECKED));
+}
 
 NexusError *forma_schema_header_read(const byte *page, uint64 available, FormaHeader *out_header) {
   if (available < F_PAGE_SIZE || !nexus_memory_bytes_equal(page, f_schema_magic, 8U)) {
@@ -515,6 +621,8 @@ static boolean f_schema_entry_read(FormaSchemaReader *reader, FormaSchemaEntry *
 
   switch (entry->kind) {
   case FTDK_ALIAS:
+  case FTDK_REFERENCE:
+    /* The second is an alias's strictness, or a link's width. */
     entry->argument = f_schema_u32_read(reader);
     entry->count    = f_schema_u8_read(reader);
     break;
@@ -533,7 +641,6 @@ static boolean f_schema_entry_read(FormaSchemaReader *reader, FormaSchemaEntry *
     entry->count    = f_schema_u32_read(reader);
     break;
   case FTDK_LIST:
-  case FTDK_REFERENCE:
   case FTDK_OPAQUE:
     entry->argument = f_schema_u32_read(reader);
     break;
@@ -541,7 +648,16 @@ static boolean f_schema_entry_read(FormaSchemaReader *reader, FormaSchemaEntry *
     break;
   }
 
-  return (boolean)(!reader->failed && entry->name[0] != '\0' && nexus_strings_string_length_get(entry->name) <= F_NAME_LENGTH_MAX);
+  if (reader->failed || nexus_strings_string_length_get(entry->name) > F_NAME_SIZE_MAX - 2U ||
+      (entry->kind == FTDK_REFERENCE && entry->count != 4U && entry->count != 8U)) {
+    return FALSE;
+  }
+
+  /* The marks that tell two types of one name apart do not count against its length. */
+  for (i = 0U; entry->name[i] == F_SCHEMA_MARK; i++) {
+  }
+
+  return (boolean)(entry->name[i] != '\0' && nexus_strings_string_length_get(entry->name + i) <= F_NAME_LENGTH_MAX);
 }
 
 static NexusError *f_schema_corrupt(const char *what) {
@@ -718,7 +834,8 @@ static NexusError *f_schema_entry_define(FormaRuntime *file, FormaSchemaEntry *e
     error = forma_runtime_type_definition_register_list(file, entries[entry->argument].id, &entry->id);
     break;
   case FTDK_REFERENCE:
-    error = forma_runtime_type_definition_register_reference(file, entries[entry->argument].id, &entry->id);
+    file->reference_size = entry->count;
+    error                = forma_runtime_type_definition_register_reference(file, entries[entry->argument].id, &entry->id);
     break;
   case FTDK_OPAQUE: {
     FormaOpaqueDescriptor descriptor;
@@ -815,16 +932,21 @@ static NexusError *f_schema_table_read(FormaHandle *handle, FormaSchemaReader *r
   NexusError *error;
   uint32      type_index = f_schema_u32_read(reader);
   uint32      shift      = f_schema_u32_read(reader);
-  uint32      slot_count = f_schema_u32_read(reader);
-  uint32      record_count;
+  uint64      slot_count = f_schema_u64_read(reader);
+  uint64      record_count;
   uint32      segments_count;
   uint32      i;
 
-  record_count   = f_schema_u32_read(reader);
+  record_count   = f_schema_u64_read(reader);
   segments_count = f_schema_u32_read(reader);
 
-  if (reader->failed || type_index >= count || entries[type_index].kind != FTDK_STRUCT || shift > F_TABLE_SHIFT_MAX || slot_count >= INT32_MAX_VAL ||
-      record_count > slot_count || segments_count > F_TABLE_SEGMENTS_MAX || ((((uint64)1U << segments_count) - 1U) << shift) < (uint64)slot_count ||
+  if (!reader->failed && slot_count > F_TABLE_SLOTS_MAX) {
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CAPACITY, "a table of %llu records needs a build with 64-bit record numbers",
+                                       (unsigned long long)slot_count);
+  }
+
+  if (reader->failed || type_index >= count || entries[type_index].kind != FTDK_STRUCT || shift > F_TABLE_SHIFT_MAX || record_count > slot_count ||
+      segments_count > F_TABLE_SEGMENTS_MAX || ((((uint64)1U << segments_count) - 1U) << shift) < slot_count ||
       forma_storage_table_find(handle, entries[type_index].id) != NULL) {
     return f_schema_corrupt("table list");
   }
@@ -834,9 +956,15 @@ static NexusError *f_schema_table_read(FormaHandle *handle, FormaSchemaReader *r
     return error;
   }
 
+  /* A segment's size must not wrap, or a short one could pass for it. */
+  if (segments_count > 0U && ((uint64)1U << (shift + segments_count - 1U)) > F_IMAGE_SIZE_MAX / table->stride) {
+    return f_schema_corrupt("table list");
+  }
+
+  table->stored_type    = entries[type_index].id;
   table->shift          = shift;
-  table->slot_count     = slot_count;
-  table->record_count   = record_count;
+  table->slot_count     = (FormaRecordIndex)slot_count;
+  table->record_count   = (FormaRecordIndex)record_count;
   table->segments_count = segments_count;
 
   for (i = 0U; i < segments_count; i++) {
@@ -854,6 +982,7 @@ NexusError *forma_schema_read(FormaHandle *handle, const FormaHeader *header, co
   NexusError       *error;
   char             *strings;
   uint64            offset;
+  uint64            root_index;
   uint32            count;
   uint32            tables_count;
   uint32            table_segments_count = 0U;
@@ -951,10 +1080,8 @@ NexusError *forma_schema_read(FormaHandle *handle, const FormaHeader *header, co
 
     for (j = 0U; j < table->segments_count; j++) {
       uint32 index = segment_indices[next++];
-      uint32 capacity;
-
       if (index >= handle->segments_count || handle->segments[index].kind != FSK_RECORDS ||
-          handle->segments[index].size != forma_storage_table_segment_size_get(table, j, &capacity)) {
+          handle->segments[index].size != forma_storage_table_segment_size_get(table, j)) {
         error = f_schema_corrupt("table list");
         break;
       }
@@ -976,12 +1103,13 @@ NexusError *forma_schema_read(FormaHandle *handle, const FormaHeader *header, co
   handle->heap_growth = f_schema_u64_read(&reader);
 
   for (i = 0U; i < F_HEAP_CLASSES; i++) {
-    handle->heap_free[i] = f_schema_u32_read(&reader);
+    handle->heap_free[i] = f_schema_u64_read(&reader);
   }
 
   handle->has_root   = (boolean)(f_schema_u8_read(&reader) != 0U);
   root_index_type    = f_schema_u32_read(&reader);
-  handle->root_index = f_schema_u32_read(&reader);
+  root_index         = f_schema_u64_read(&reader);
+  handle->root_index = (FormaRecordIndex)root_index;
 
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     if (reader.failed || handle->heap_bump > handle->heap_end || handle->heap_bump % F_HEAP_UNIT != 0U ||
@@ -989,7 +1117,7 @@ NexusError *forma_schema_read(FormaHandle *handle, const FormaHeader *header, co
         handle->heap_growth < F_HEAP_SEGMENT_FIRST || handle->heap_growth > F_HEAP_SEGMENT_GROWTH) {
       error = f_schema_corrupt("heap state");
     } else if (handle->has_root) {
-      if (root_index_type >= count) {
+      if (root_index_type >= count || root_index > F_TABLE_SLOTS_MAX) {
         error = f_schema_corrupt("root");
       } else {
         handle->root_type = entries[root_index_type].id;

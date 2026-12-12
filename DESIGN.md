@@ -20,18 +20,21 @@ The environment holds everything else:
 
 ### 3. System Programs (Rules and Routines)
 - A document holds offsets and block numbers, never pointers, and carries its own types.
-- Layout is computed by Forma and is the same on every machine; file order is little-endian.
+- The type system alone decides layout, the same on every machine; file order is little-endian. Files, text, journals
+  and generated code follow it, which makes it the one description other languages need to put types over records.
 - A record keeps its index until removed, and appending does not move records.
 - A commit is all or nothing.
 - Stored types are matched to registered ones by name; losing data needs the caller's permission.
-- A document is untrusted until verified, and verification is the default.
+- Opening costs what the header, the types and the table list cost, never what the records cost. Verifying every value
+  is asked for, and is meant for documents from others.
+- Nothing is built per record or per block at opening; what is needed is made when first used.
 
 ### 4. Internal Differentiation
 One system per file, `src/f_<system>.c`.
 
 | System | Responsibility |
 |---|---|
-| runtime | type registry, layout, defaults |
+| runtime | type registry, layout, defaults; calls no file or text-format system |
 | storage | segments, record tables' memory, the text and list heap |
 | table, list, union, string, field | reading and changing values |
 | schema | types and bookkeeping as stored in a document |
@@ -50,10 +53,12 @@ journals the changed old ones, then applies them; the header's generation ties a
 `forma.h` is the whole interface. Types come from C declarations or registration calls; values are reached by field
 IDs or through generated structs; custom types are coupled by their hooks.
 
-Two things a client should know:
+Three things a client should know:
 - Opening a document registers the types it names that the runtime lacks. A program reading files from strangers
   should open them with a runtime it can throw away.
-- Full verification accepts lists nested at most 4096 deep.
+- The default open checks the structure only. Damage inside values then surfaces when they are used, never as a memory
+  fault, so ask for full verification of a document from someone else. It accepts lists nested at most 4096 deep.
+- A table of an older type converts when first used, so lost data is reported from then on.
 
 ## Decisions
 - [0001-documents-are-their-file-format](./adr/0001-documents-are-their-file-format.md)

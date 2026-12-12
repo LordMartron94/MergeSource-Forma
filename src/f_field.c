@@ -128,8 +128,9 @@ boolean forma_field_token_parse(const FormaRuntime *runtime, FormaTypeDefinition
   case FFR_UINT16:
     return f_field_unsigned_parse(text, UINT16_MAX_VAL, out_value, 2U);
   case FFR_UINT32:
-  case FFR_REFERENCE:
     return f_field_unsigned_parse(text, UINT32_MAX_VAL, out_value, 4U);
+  case FFR_REFERENCE:
+    return f_field_unsigned_parse(text, definition->size == 8U ? UINT64_MAX_VAL : UINT32_MAX_VAL, out_value, definition->size);
   case FFR_UINT64:
     return f_field_unsigned_parse(text, UINT64_MAX_VAL, out_value, 8U);
   case FFR_INT8:
@@ -223,8 +224,9 @@ real64 forma_field_number_get(const void *record, FormaField field) {
   case FFR_UINT16:
     return (real64) * (const uint16 *)(const void *)at;
   case FFR_UINT32:
-  case FFR_REFERENCE:
     return (real64) * (const uint32 *)(const void *)at;
+  case FFR_REFERENCE:
+    return (real64) * (const FormaReference *)(const void *)at;
   case FFR_UINT64:
     return (real64) * (const uint64 *)(const void *)at;
   case FFR_INT8:
@@ -300,8 +302,11 @@ void forma_field_number_set(void *record, FormaField field, real64 number) {
     *(uint16 *)(void *)at = (uint16)f_field_unsigned_clamp(number, UINT16_MAX_VAL);
     break;
   case FFR_UINT32:
-  case FFR_REFERENCE:
     *(uint32 *)(void *)at = (uint32)f_field_unsigned_clamp(number, UINT32_MAX_VAL);
+    break;
+  case FFR_REFERENCE:
+    *(FormaReference *)(void *)at =
+        (FormaReference)f_field_unsigned_clamp(number, NEXUS_SIZEOF(FormaReference) == 8U ? UINT64_MAX_VAL : UINT32_MAX_VAL);
     break;
   case FFR_UINT64:
     *(uint64 *)(void *)at = f_field_unsigned_clamp(number, UINT64_MAX_VAL);
