@@ -5,10 +5,63 @@
 
 #include "../forma.h"
 
+/* Documents are little-endian; a host of the other order swaps on the way in and out. The force
+   definition lets that path be exercised on a little-endian machine. */
+#if NEXUS_ARCH_BIG_ENDIAN || defined(FORMA_FORCE_BYTE_SWAP)
+#  define FORMA_BYTE_SWAP 1
+#else
+#  define FORMA_BYTE_SWAP 0
+#endif
+
+/* The unit of change tracking and journaling; a format constant, not the machine's page size. */
+#define F_PAGE_SIZE          4096U
+#define F_TABLE_SEGMENTS_MAX 32U
+/* A heap block opens with its size class and state, each 32 bits. */
+#define F_HEAP_BLOCK_HEADER   8U
+#define F_HEAP_BLOCK_LIVE     0x4C495645U
+#define F_HEAP_BLOCK_FREE     0x46524545U
+#define F_HEAP_UNIT           8U
+#define F_HEAP_CLASSES        53U /* 8 bytes up to 1 GiB of data */
+#define F_HEAP_SEGMENT_FIRST  0x10000U
+#define F_HEAP_SEGMENT_GROWTH 0x4000000U
+#define F_TABLE_SEGMENT_FIRST 0x1000U
+#define F_IMAGE_SIZE_MAX      ((uint64)UINT32_MAX_VAL * F_HEAP_UNIT) /* every heap offset fits a block index */
+#define F_NAME_LENGTH_MAX     FORMA_NAME_LENGTH_MAX                  /* bytes of a type, field or value name */
+#define F_NAME_SIZE_MAX       256U                                   /* room for any name, a private registry's marks included */
+#define F_TABLE_SHIFT_MAX     12U
+#define F_VALUE_DEPTH_MAX     64U   /* types held within types */
+#define F_LIST_DEPTH_MAX      4096U /* lists held within lists that full verification accepts */
+
+/* ---------------------------------------------------------------------------- */
+/* TYPE REGISTRY                                                                */
+/* ---------------------------------------------------------------------------- */
+
+/* A text default inside a type's initial value, applied after the bytes are copied. */
+typedef struct FormaTextDefault {
+  uint32      offset;
+  const char *text; /* borrowed from the field block of the struct that declared it */
+} FormaTextDefault;
+
 /* Mutable ownership stays private; public descriptions borrow const views. */
 typedef struct FormaRuntimeTypeDefinition {
   char                   *definition_name;
   FormaTypeDefinitionKind definition_kind;
+
+  FormaRepresentation representation;
+  uint32              size;
+  uint32              alignment;
+
+  boolean holds_storage; /* text or a list somewhere inside, by value */
+  boolean strict;        /* a distinct identity, or an alias of one */
+  boolean is_boolean;
+  boolean constrained; /* holds a value that full verification can reject */
+
+  FormaTypeDefinitionID base; /* this type with every alias followed */
+
+  /* A new value of the type; NULL means all zero. An alias borrows its original's. */
+  byte             *template_bytes;
+  FormaTextDefault *text_defaults;
+  uint32            text_defaults_count;
 
   union {
     struct {
@@ -17,16 +70,356 @@ typedef struct FormaRuntimeTypeDefinition {
     } alias;
 
     struct {
-      FormaStructFieldDefinition *ordered_fields;
-      uint8                       ordered_fields_count;
+      FormaStructFieldDefinition *ordered_fields; /* one block with the metadata and every string */
+      uint32                     *offsets;        /* inside that block */
+      uint16                      ordered_fields_count;
     } t_struct;
+
+    struct {
+      FormaEnumValueDefinition *values; /* one block with the names */
+      uint16                    values_count;
+      int32                     initial;
+    } t_enum;
+
+    struct {
+      FormaTypeDefinitionID element;
+      uint32                count;
+    } array;
+
+    struct {
+      FormaTypeDefinitionID element;
+    } list;
+
+    struct {
+      FormaTypeDefinitionID target;
+    } reference;
+
+    FormaOpaqueDescriptor opaque;
   } info;
 } FormaRuntimeTypeDefinition;
 
 struct FormaRuntime {
-  EchoRuntime *echo;
+  EchoRuntime *echo; /* NULL for the private registry that describes a document's own types */
   EchoSystem  *log_system;
   EchoContext *log_context;
 
-  NexusDataSlabbedList *type_definitions; /* FormaRuntimeTypeDefinition */
+  NexusDataSlabbedList *type_definitions; /* FormaRuntimeTypeDefinition; addresses are stable */
+  NexusDataHashMap     *type_names;       /* const char * -> FormaTypeDefinitionID */
 };
+
+/* Summary: an empty-but-for-built-ins registry without logging, for a document's own types. */
+extern FormaRuntime *forma_runtime_registry_create(void);
+
+/* Summary: the definition of a registered ID; the ID must be in range. */
+extern const FormaRuntimeTypeDefinition *forma_runtime_type_get(const FormaRuntime *runtime, FormaTypeDefinitionID definition_id);
+
+/* ---------------------------------------------------------------------------- */
+/* HANDLE                                                                       */
+/* ---------------------------------------------------------------------------- */
+
+typedef enum FormaSegmentKind {
+  FSK_HEADER,
+  FSK_RECORDS,
+  FSK_HEAP,
+  FSK_META,
+  FSK_FREE,
+
+  FSK_COUNT
+} FormaSegmentKind;
+
+/* A page-aligned run of the file, at a fixed address for the life of the handle. */
+typedef struct FormaSegment {
+  uint64 offset;
+  uint64 size;
+  byte  *memory;
+
+  uint32  kind;
+  boolean owned; /* memory is its own anonymous mapping rather than part of the file mapping */
+} FormaSegment;
+
+typedef struct FormaTable {
+  FormaTypeDefinitionID type;
+  uint32                stride;
+  uint32                shift; /* segment k holds (1 << shift) << k records, then their live bits */
+  uint32                slot_count;
+  uint32                record_count;
+  uint32                free_hint; /* no removed slot lies below this one */
+
+  uint32 segments_count;
+  uint64 segment_offsets[F_TABLE_SEGMENTS_MAX];
+  byte  *segments[F_TABLE_SEGMENTS_MAX];
+} FormaTable;
+
+struct FormaHandle {
+  FormaRuntime *runtime;
+
+  FormaSegment *segments; /* ascending offset, without gaps */
+  uint32        segments_count;
+  uint32        segments_capacity;
+  uint64        image_size;
+
+  byte  *mapping; /* the committed file, privately mapped, or a copy of an image */
+  uint64 mapping_size;
+
+  uint64    *dirty; /* one bit per page */
+  uint_large dirty_words;
+
+  FormaTable **tables; /* by type ID; NULL for a type without records */
+  uint32       tables_capacity;
+
+  uint64 heap_bump; /* next unused byte of the newest heap segment */
+  uint64 heap_end;
+  uint64 heap_growth;
+  uint32 heap_free[F_HEAP_CLASSES]; /* block indices */
+
+  FormaTypeDefinitionID root_type;
+  uint32                root_index;
+  boolean               has_root;
+
+  NexusFileHandle *file;          /* holds the lock; NULL without a committed file */
+  NexusFileHandle *replaced_file; /* the file a rewrite renamed over, still locked against latecomers */
+  NexusPath        path;
+  boolean          has_path;
+  boolean          writable;
+  boolean          rewrite_on_commit; /* no file yet, or its layout differs from the handle's */
+  boolean          data_loss;
+  boolean          allow_data_loss;
+
+  uint64 identifier; /* ties a journal to its file */
+  uint64 generation;
+  uint64 committed_size;
+  uint32 meta_segment; /* index into segments, or UINT32_MAX_VAL */
+};
+
+/* ---------------------------------------------------------------------------- */
+/* STORAGE                                                                      */
+/* ---------------------------------------------------------------------------- */
+
+/* Summary: an empty handle without segments. */
+extern FormaHandle *forma_storage_handle_create(FormaRuntime *runtime);
+
+/* Summary: releases a handle's memory, mapping and file. */
+extern void forma_storage_handle_destroy(FormaHandle *handle);
+
+/* Summary: records a segment that is already in memory, at the end of the image. */
+extern void forma_storage_segment_attach(FormaHandle *handle, const FormaSegment *segment);
+
+/* Summary: adds a zeroed segment of at least size bytes, reusing a free one of that size. */
+extern NexusError *forma_storage_segment_add(FormaHandle *handle, uint64 size, FormaSegmentKind kind, uint32 *out_index);
+
+/* Summary: the memory of a file offset, or NULL when size bytes there leave their segment. */
+extern byte *forma_storage_pointer_get(const FormaHandle *handle, uint64 offset, uint64 size);
+
+/* Summary: marks the pages under a file range as changed. */
+extern void forma_storage_dirty_mark(FormaHandle *handle, uint64 offset, uint64 size);
+
+/* Summary: the table of a defined struct type, created empty on first use. */
+extern NexusError *forma_storage_table_ensure(FormaHandle *handle, FormaTypeDefinitionID type, FormaTable **out_table);
+
+/* Summary: the table of a type, or NULL. */
+extern FormaTable *forma_storage_table_find(const FormaHandle *handle, FormaTypeDefinitionID type);
+
+/* Summary: capacity and layout of one table segment. */
+extern uint64 forma_storage_table_segment_size_get(const FormaTable *table, uint32 segment, uint32 *out_capacity);
+
+/* Summary: makes room for slot count slots. */
+extern NexusError *forma_storage_table_reserve(FormaHandle *handle, FormaTable *table, uint32 slot_count);
+
+/* Summary: the address of a slot below the table's capacity, its segment and its place within it. */
+extern byte *forma_storage_table_slot(const FormaTable *table, uint32 slot, uint32 *out_segment, uint32 *out_local);
+
+/* Summary: the live bits that follow a segment's records. */
+extern uint64 *forma_storage_table_live_bits(const FormaTable *table, uint32 segment);
+
+/* Summary: the whole size of a block of one size class. */
+extern uint32 forma_storage_block_size_get(uint32 size_class);
+
+/* Summary: TRUE when the bytes lie within one heap segment. */
+extern boolean forma_storage_heap_range_is(const FormaHandle *handle, uint64 offset, uint64 size);
+
+/* Summary: a heap block of at least size data bytes, zeroed and marked changed. */
+extern NexusError *forma_storage_block_allocate(FormaHandle *handle, uint64 size, uint32 *out_block, byte **out_data);
+
+/* Summary: the data of a block and its capacity, or NULL when the index names none. */
+extern byte *forma_storage_block_get(const FormaHandle *handle, uint32 block, uint32 *out_capacity);
+
+/* Summary: returns a block to its size class. */
+extern void forma_storage_block_release(FormaHandle *handle, uint32 block);
+
+/* Summary: releases the text and lists a value holds and zeroes those members. */
+extern void forma_storage_value_release(FormaHandle *handle, FormaTypeDefinitionID type, byte *value);
+
+/* Summary: writes a new value of the type, its defaults included, over bytes that hold nothing. */
+extern NexusError *forma_storage_value_initialize(FormaHandle *handle, FormaTypeDefinitionID type, byte *value);
+
+/* ---------------------------------------------------------------------------- */
+/* SCHEMA, JOURNAL, TRANSFORM, VERIFY                                           */
+/* ---------------------------------------------------------------------------- */
+
+/* A growable byte buffer written in the document's byte order. */
+typedef struct FormaBytes {
+  byte      *data;
+  uint_large size;
+  uint_large capacity;
+} FormaBytes;
+
+/* What the header page records. */
+typedef struct FormaHeader {
+  uint64 identifier;
+  uint64 generation;
+  uint64 image_size;
+  uint64 meta_offset;
+  uint64 meta_size;
+  uint64 meta_checksum;
+} FormaHeader;
+
+/*
+Summary: reads and checks a header page.
+Errors: returns GLOBAL_FORMA_HANDLE_CORRUPT or UNSUPPORTED_VERSION.
+*/
+extern NexusError *forma_schema_header_read(const byte *page, uint64 available, FormaHeader *out_header);
+
+/* Summary: writes the current types, tables and root into the image, then the header page. */
+extern NexusError *forma_schema_seal(FormaHandle *handle);
+
+/*
+Summary: rebuilds a handle's segments, tables and types from its metadata.
+Params:
+  handle    holds the mapping and a private registry to receive the file's types
+  metadata  borrowed, untrusted
+*/
+extern NexusError *forma_schema_read(FormaHandle *handle, const FormaHeader *header, const byte *metadata);
+
+/* Summary: a type's name as its document wrote it, without the marks a private registry adds. */
+extern void forma_schema_name_get(const FormaRuntime *runtime, FormaTypeDefinitionID type, char *out_name);
+
+/*
+Summary: finds the client's type for a document's type by name, registering what the client lacks.
+Errors: returns a registration error, or GLOBAL_FORMA_HANDLE_CORRUPT for impossibly deep types.
+*/
+extern NexusError *forma_schema_types_adopt(FormaRuntime *client, const FormaRuntime *file, FormaTypeDefinitionID file_type,
+                                            FormaTypeDefinitionID *out_type);
+
+/* Summary: a path with a suffix, for the files kept beside a document. */
+extern NexusError *forma_journal_path_get(const NexusPath *path, const char *suffix, NexusPath *out_path);
+
+/* Summary: makes a file's directory entry durable. */
+extern NexusError *forma_journal_directory_sync(const NexusPath *path);
+
+/* Summary: writes the changed pages of a committed file through a journal. */
+extern NexusError *forma_journal_commit(FormaHandle *handle, uint64 new_size);
+
+/*
+Summary: applies a whole journal left beside path by an interrupted commit.
+Params:
+  file         the locked file to repair; NULL repairs only the mapping, for a reader
+  mapping      the document, mapped privately
+  out_applied  out; TRUE when pages were applied
+*/
+extern NexusError *forma_journal_recover(const NexusPath *path, NexusFileHandle *file, byte *mapping, uint64 mapping_size, boolean *out_applied);
+
+/* Summary: copies every record of source into destination, converting by name between their types. */
+extern NexusError *forma_transform_document_copy(const FormaHandle *source, FormaHandle *destination, boolean *out_data_loss);
+
+/* Summary: TRUE when two types, possibly of two registries, store values identically. */
+extern boolean forma_transform_types_match(const FormaRuntime *first, FormaTypeDefinitionID first_type, const FormaRuntime *second,
+                                           FormaTypeDefinitionID second_type);
+
+/*
+Summary: reverses the byte order of every value in the image, between host and document order.
+Description: does nothing where the two orders are the same.
+Params: to_host  TRUE when the image holds document order on entry
+*/
+extern void forma_verify_bytes_swap(FormaHandle *handle, boolean to_host);
+
+/* ---------------------------------------------------------------------------- */
+/* LEXER                                                                        */
+/* ---------------------------------------------------------------------------- */
+
+typedef enum FormaTokenKind {
+  FTK_END,
+  FTK_IDENTIFIER,
+  FTK_NUMBER,
+  FTK_STRING, /* with its quotes */
+  FTK_PUNCTUATION,
+  FTK_INVALID,
+
+  FTK_COUNT
+} FormaTokenKind;
+
+typedef struct FormaToken {
+  FormaTokenKind kind;
+  const char    *start;
+  uint_large     length;
+  uint32         line;
+} FormaToken;
+
+typedef struct FormaLexer {
+  const char *cursor;
+  uint32      line;
+  boolean     line_is_blank; /* a '#' here starts a preprocessor line */
+
+  const char *comment; /* the last comment skipped before the latest token, or NULL */
+  uint_large  comment_length;
+  boolean     comment_leads; /* it starts on a later line than the token before it */
+} FormaLexer;
+
+/* Summary: starts reading NUL-terminated source. */
+extern void forma_lexer_initialize(FormaLexer *lexer, const char *source);
+
+/* Summary: consumes the next token. */
+extern FormaToken forma_lexer_next(FormaLexer *lexer);
+
+/* Summary: the next token without consuming it. */
+extern FormaToken forma_lexer_peek(const FormaLexer *lexer);
+
+/* Summary: TRUE when the token is exactly text. */
+extern boolean forma_lexer_token_is(FormaToken token, const char *text);
+
+/* Summary: copies the token as a string. FALSE when it does not fit. */
+extern boolean forma_lexer_token_copy(FormaToken token, char *out, uint_large capacity);
+
+/* Summary: unescapes a string token into out, which needs room for the token's length. */
+extern boolean forma_lexer_string_decode(FormaToken token, char *out, uint_large *out_length);
+
+/* ---------------------------------------------------------------------------- */
+/* FIELD                                                                        */
+/* ---------------------------------------------------------------------------- */
+
+/*
+Summary: parses one number, boolean or enum value name into a value of the type.
+Returns: FALSE when the token does not fit the type.
+*/
+extern boolean forma_field_token_parse(const FormaRuntime *runtime, FormaTypeDefinitionID type, FormaToken token, byte *out_value);
+
+/* ---------------------------------------------------------------------------- */
+/* TABLE                                                                        */
+/* ---------------------------------------------------------------------------- */
+
+/* Summary: adds count records holding their defaults at consecutive new indices. */
+extern NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefinitionID type, uint32 count, uint32 *out_first_index);
+
+/* ---------------------------------------------------------------------------- */
+/* PARSER AND FORMAT                                                            */
+/* ---------------------------------------------------------------------------- */
+
+/*
+Summary: registers declarations for as long as the next token starts one.
+Params: fallback  nullable; a runtime whose types a declaration may name without declaring
+*/
+extern NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRuntime *fallback, FormaLexer *lexer);
+
+/* Summary: finds a type by the name source text uses, taking it from fallback when runtime lacks it. */
+extern NexusError *forma_parser_type_find(FormaRuntime *runtime, const FormaRuntime *fallback, const char *name, uint32 line,
+                                          FormaTypeDefinitionID *out_type);
+
+/*
+Summary: lists the types and everything they need, each after the types it holds by value.
+Params: out_order  room for one entry per registered type
+*/
+extern void forma_format_types_order(const FormaRuntime *runtime, const FormaTypeDefinitionID *types, uint32 types_count,
+                                     FormaTypeDefinitionID *out_order, uint32 *out_count);
+
+/* Summary: appends the declarations of the listed types and everything they need, in order of use. */
+extern NexusError *forma_format_declarations_write(const FormaRuntime *runtime, const FormaTypeDefinitionID *types, uint32 types_count,
+                                                   NexusStringBuilder *builder);

@@ -1,8 +1,13 @@
 #pragma once
 
 /*
-Summary: Forma defines data identities and their structural relationships.
-Layer: type definitions over Nexus and Echo.
+Summary: Forma defines data identities, their structural relationships, and the documents that hold them.
+Description:
+  A FormaRuntime owns type definitions. A FormaHandle holds records of those
+  types in one self-describing buffer that is its own file format: records are
+  edited where they lie, can be memory-mapped, and are committed atomically.
+Layer: above Nexus and Echo.
+See: DESIGN.md, adr/0001-documents-are-their-file-format, adr/0002-type-system
 */
 
 #include <nexus.h>
@@ -18,6 +23,8 @@ Layer: type definitions over Nexus and Echo.
 
 #define FORMA_ERROR_LIBRARY_IDENTIFIER                 NEXUS_PROGRAM_ERROR_LIBRARY_IDENTIFIER_CREATE('F', 'R', 'M', 'A')
 #define FORMA_ERROR_TYPE_DEFINITIONS_SYSTEM_IDENTIFIER NEXUS_PROGRAM_ERROR_FACILITY_IDENTIFIER_CREATE('T', 'Y', 'P', 'S')
+#define FORMA_ERROR_HANDLE_SYSTEM_IDENTIFIER           NEXUS_PROGRAM_ERROR_FACILITY_IDENTIFIER_CREATE('H', 'N', 'D', 'L')
+#define FORMA_ERROR_SOURCE_SYSTEM_IDENTIFIER           NEXUS_PROGRAM_ERROR_FACILITY_IDENTIFIER_CREATE('S', 'R', 'C', 'E')
 
 #define FORMA_TYPE_DEFINITIONS_ERROR_LIST(X, library, facility)                                                                                      \
   X(FORMA_TYPE_DEFINITION_DUPLICATE, 0U, 1U, library, facility)                                                                                      \
@@ -25,17 +32,39 @@ Layer: type definitions over Nexus and Echo.
   X(FORMA_TYPE_DEFINITION_INVALID, 0U, 3U, library, facility)                                                                                        \
   X(FORMA_TYPE_DEFINITION_LIMIT_REACHED, 0U, 4U, library, facility)                                                                                  \
   X(FORMA_TYPE_DEFINITION_FIELD_DUPLICATE, 0U, 5U, library, facility)                                                                                \
-  X(FORMA_TYPE_DEFINITION_FIELD_INVALID, 0U, 6U, library, facility)
+  X(FORMA_TYPE_DEFINITION_FIELD_INVALID, 0U, 6U, library, facility)                                                                                  \
+  X(FORMA_TYPE_DEFINITION_INCOMPLETE, 0U, 7U, library, facility)
 
 NEXUS_ERROR_FACILITY_DEFINE(FormaTypeDefinitionsError, FORMA_ERROR_LIBRARY_IDENTIFIER, FORMA_ERROR_TYPE_DEFINITIONS_SYSTEM_IDENTIFIER,
                             FORMA_TYPE_DEFINITIONS_ERROR_LIST)
 
+#define FORMA_HANDLE_ERROR_LIST(X, library, facility)                                                                                                \
+  X(FORMA_HANDLE_READ_ONLY, 0U, 1U, library, facility)                                                                                               \
+  X(FORMA_HANDLE_CORRUPT, 0U, 2U, library, facility)                                                                                                 \
+  X(FORMA_HANDLE_UNSUPPORTED_VERSION, 0U, 3U, library, facility)                                                                                     \
+  X(FORMA_HANDLE_LOCKED, 0U, 4U, library, facility)                                                                                                  \
+  X(FORMA_HANDLE_DATA_LOSS, 0U, 5U, library, facility)                                                                                               \
+  X(FORMA_HANDLE_NO_PATH, 0U, 6U, library, facility)                                                                                                 \
+  X(FORMA_HANDLE_CAPACITY, 0U, 7U, library, facility)                                                                                                \
+  X(FORMA_HANDLE_RECORD_NOT_FOUND, 0U, 8U, library, facility)
+
+NEXUS_ERROR_FACILITY_DEFINE(FormaHandleError, FORMA_ERROR_LIBRARY_IDENTIFIER, FORMA_ERROR_HANDLE_SYSTEM_IDENTIFIER, FORMA_HANDLE_ERROR_LIST)
+
+#define FORMA_SOURCE_ERROR_LIST(X, library, facility)                                                                                                \
+  X(FORMA_SOURCE_SYNTAX, 0U, 1U, library, facility)                                                                                                  \
+  X(FORMA_SOURCE_UNKNOWN_NAME, 0U, 2U, library, facility)                                                                                            \
+  X(FORMA_SOURCE_VALUE_OUT_OF_RANGE, 0U, 3U, library, facility)                                                                                      \
+  X(FORMA_SOURCE_UNSUPPORTED, 0U, 4U, library, facility)
+
+NEXUS_ERROR_FACILITY_DEFINE(FormaSourceError, FORMA_ERROR_LIBRARY_IDENTIFIER, FORMA_ERROR_SOURCE_SYSTEM_IDENTIFIER, FORMA_SOURCE_ERROR_LIST)
+
 /*
 Summary: FormaRuntime owns immutable registered type definitions.
-Ownership: owns all registered names and field descriptions until destruction.
+Ownership: owns all registered names and descriptions until destruction.
 Thread-safety:
   Caller synchronizes registration and destruction with every access to the
-  runtime and its borrowed views. Read-only queries may run concurrently.
+  runtime, its borrowed views and the handles using it. Read-only queries may
+  run concurrently.
 */
 typedef struct FormaRuntime FormaRuntime;
 
@@ -55,17 +84,17 @@ extern FormaRuntime *forma_runtime_create(EchoRuntime *echo, EchoSystem *parent_
 
 /*
 Summary: destroys a Forma runtime and its registered definitions.
-Ownership: consumes runtime and invalidates every borrowed name and field view.
+Ownership: consumes runtime and invalidates every borrowed name and view.
 Errors: NULL runtime asserts.
-Thread-safety: requires exclusive access and no remaining users of borrowed views.
+Thread-safety: requires exclusive access; destroy its handles first.
 */
 extern void forma_runtime_destroy(FormaRuntime *runtime);
 
 /*
 Summary: identifies a registered type within its owning runtime.
 Description:
-  IDs are registration indexes, not numeric-category bit fields or portable
-  schema identifiers. Built-in identities are listed in
+  IDs are registration indexes, not portable identifiers: documents refer to
+  types by name. Built-in identities are listed in
   forma_runtime_builtin_type_definition_id_table.
 */
 typedef uint16 FormaTypeDefinitionID;
@@ -73,167 +102,353 @@ typedef uint16 FormaTypeDefinitionID;
 /*
 Summary: maximum registered type definitions per runtime, including built-ins.
 Description:
-  The uint16 count API limits the registry to 65,535 definitions, with IDs
-  0..65,534. All registration functions return
-  GLOBAL_FORMA_TYPE_DEFINITION_LIMIT_REACHED at capacity, leaving the registry
-  and any output definition ID unchanged.
+  All registration functions return GLOBAL_FORMA_TYPE_DEFINITION_LIMIT_REACHED
+  at capacity, leaving the registry and any output definition ID unchanged.
 */
 #define FORMA_TYPE_DEFINITIONS_REGISTERED_MAX UINT16_MAX_VAL
 
+/* Summary: largest size in bytes of one value of any type. */
+#define FORMA_TYPE_DEFINITION_SIZE_MAX 0x100000U
+
+/* Summary: longest name, in bytes, of a type, field or enum value. */
+#define FORMA_NAME_LENGTH_MAX 200U
+
+typedef enum FormaTypeDefinitionKind {
+  FTDK_PRIMITIVE,
+  FTDK_ALIAS,
+  FTDK_STRUCT,
+  FTDK_ENUM,
+  FTDK_UNION,
+  FTDK_ARRAY,
+  FTDK_LIST,
+  FTDK_REFERENCE,
+  FTDK_OPAQUE,
+
+  FTDK_COUNT
+} FormaTypeDefinitionKind;
+
 /*
-Summary: names a struct field and identifies its registered type.
-Description: field order is declaration order, independent of physical layout.
+Summary: how a value of a type is physically stored, after aliases are followed.
+*/
+typedef enum FormaRepresentation {
+  FFR_UINT8,
+  FFR_UINT16,
+  FFR_UINT32,
+  FFR_UINT64,
+  FFR_INT8,
+  FFR_INT16,
+  FFR_INT32,
+  FFR_INT64,
+  FFR_REAL32,
+  FFR_REAL64,
+  FFR_TEXT,
+  FFR_ENUM,
+  FFR_STRUCT,
+  FFR_UNION,
+  FFR_ARRAY,
+  FFR_LIST,
+  FFR_REFERENCE,
+  FFR_OPAQUE,
+
+  FFR_COUNT
+} FormaRepresentation;
+
+/*
+Summary: a stored text value; zero-initialized means empty.
+Description: read with forma_string_get and write with forma_string_set.
+*/
+typedef struct FormaText {
+  uint32 _block;
+  uint32 length; /* bytes, without the terminating NUL */
+} FormaText;
+
+/*
+Summary: a stored growable array; zero-initialized means empty.
+Description: read and change it through forma_list_*.
+*/
+typedef struct FormaList {
+  uint32 _block;
+  uint32 count;
+} FormaList;
+
+/* Summary: a stored link to a record of one struct type; zero is the null link. */
+typedef uint32 FormaReference;
+
+#define FORMA_REFERENCE_NULL 0U
+
+/* Summary: the link to the record at index. */
+static NEXUS_MAYBE_UNUSED FormaReference forma_reference_make(uint32 index) {
+  return index + 1U;
+}
+
+/* Summary: the record index a non-null link refers to. */
+static NEXUS_MAYBE_UNUSED uint32 forma_reference_index_get(FormaReference reference) {
+  return reference - 1U;
+}
+
+/*
+Summary: optional facts about a struct field.
+Description:
+  default_value is written in Forma's text syntax ("1.5", "true", "GREEN",
+  "\"name\"", "(1, 2, 3)") and applies to new records and to records read from
+  a document that predates the field. It is supported for numbers, booleans,
+  enums, text and fixed arrays of numbers, whose list may also be written
+  "[1, 2, 3]" where no C preprocessor has to accept it. minimum and maximum are enforced
+  when reading the text format; direct writes are not checked.
+Ownership: strings are borrowed during registration and copied.
+*/
+typedef struct FormaFieldMetadata {
+  const char *default_value; /* nullable */
+  const char *unit;          /* nullable */
+  const char *comment;       /* nullable */
+
+  real64  minimum;
+  real64  maximum;
+  boolean has_minimum;
+  boolean has_maximum;
+} FormaFieldMetadata;
+
+/*
+Summary: names a struct field or union variant and identifies its type.
+Description: order is declaration order, which is also storage order.
 Ownership:
-  Input names are borrowed during registration and copied by the runtime.
-  Queried names are borrowed from the runtime until its destruction.
+  Input names and metadata are borrowed during registration and copied.
+  Queried ones are borrowed from the runtime until its destruction.
 */
 typedef struct FormaStructFieldDefinition {
-  const char           *name;
-  FormaTypeDefinitionID type_definition_id;
+  const char               *name;
+  FormaTypeDefinitionID     type_definition_id;
+  const FormaFieldMetadata *metadata; /* nullable */
 } FormaStructFieldDefinition;
 
 /*
 Summary: names a struct field and its type for name-based registration.
-Ownership: both strings are borrowed during registration; neither is retained.
+Ownership: strings and metadata are borrowed during registration.
 */
 typedef struct FormaStructFieldDefinitionByName {
-  const char *name;
-  const char *type_definition_name;
+  const char               *name;
+  const char               *type_definition_name;
+  const FormaFieldMetadata *metadata; /* nullable */
 } FormaStructFieldDefinitionByName;
 
+/* Summary: one named value of an enum. */
+typedef struct FormaEnumValueDefinition {
+  const char *name;
+  int32       value;
+} FormaEnumValueDefinition;
+
 /*
-Summary: registers a named primitive identity without representation metadata.
-Params:
-  definition_name    nonempty; copied
-  out_definition_id  nullable; written only on success
-Ownership: runtime owns the copied name; no input pointer is retained.
-Errors:
-  NULL runtime or definition_name asserts.
-  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an empty name,
-  GLOBAL_FORMA_TYPE_DEFINITION_DUPLICATE for a registered name, or
-  GLOBAL_FORMA_TYPE_DEFINITION_LIMIT_REACHED at capacity. Failure changes no state.
-Thread-safety: caller synchronizes access to runtime.
-Complexity:
-  O(registered definitions plus compared/copied name bytes); allocates a name.
+Summary: converts an opaque value to a number, for schema changes.
+Params: value  borrowed bytes of the type's size
 */
-extern NexusError *forma_runtime_type_definition_register_primitive(FormaRuntime *runtime, const char *definition_name,
-                                                                    FormaTypeDefinitionID *out_definition_id);
+typedef real64 FormaOpaqueToNumberFunction(const void *value, void *user_data);
+
+/* Summary: stores a number into an opaque value. */
+typedef void FormaOpaqueFromNumberFunction(void *out_value, real64 number, void *user_data);
+
+/*
+Summary: writes an opaque value in Forma's text format, as one quoted-string body.
+Returns: an error from the builder, or success.
+*/
+typedef NexusError *FormaOpaqueToTextFunction(const void *value, NexusStringBuilder *out, void *user_data);
+
+/* Summary: reads back what the matching FormaOpaqueToTextFunction wrote. FALSE rejects the text. */
+typedef boolean FormaOpaqueFromTextFunction(const char *text, void *out_value, void *user_data);
+
+/* Summary: checks a value loaded from an untrusted document. FALSE rejects the document. */
+typedef boolean FormaOpaqueValidateFunction(const void *value, void *user_data);
+
+/* Summary: reverses the byte order of a value's parts, in place. */
+typedef void FormaOpaqueByteSwapFunction(void *value, void *user_data);
+
+/*
+Summary: describes a client type whose contents Forma stores but does not understand.
+Description:
+  An opaque value is plain bytes: it must hold no pointers, references, text
+  or lists. byte_swap may be NULL only when the bytes mean the same on every
+  byte order (an identifier or a byte string); otherwise it keeps documents
+  portable. The other functions are optional: without them the value is stored
+  and copied, shown as hexadecimal in the text format, and never converted.
+Ownership: name is copied; functions and user_data are retained.
+*/
+typedef struct FormaOpaqueDescriptor {
+  const char *name;
+  uint32      size;      /* 1..FORMA_TYPE_DEFINITION_SIZE_MAX, a multiple of alignment */
+  uint32      alignment; /* 1, 2, 4 or 8 */
+
+  FormaOpaqueToNumberFunction   *to_number;
+  FormaOpaqueFromNumberFunction *from_number;
+  FormaOpaqueToTextFunction     *to_text;
+  FormaOpaqueFromTextFunction   *from_text;
+  FormaOpaqueValidateFunction   *validate;
+  FormaOpaqueByteSwapFunction   *byte_swap;
+
+  void *user_data;
+} FormaOpaqueDescriptor;
+
+/*
+Summary: registers a client type stored as opaque bytes.
+Params: out_definition_id  nullable; written only on success
+Errors:
+  NULL runtime, descriptor or name asserts.
+  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an empty name or a size or
+  alignment outside the descriptor's limits, DUPLICATE for a registered name,
+  or LIMIT_REACHED. Failure changes no state.
+*/
+extern NexusError *forma_runtime_type_definition_register_opaque(FormaRuntime *runtime, const FormaOpaqueDescriptor *descriptor,
+                                                                 FormaTypeDefinitionID *out_definition_id);
 
 /*
 Summary: registers a named alias of an existing type.
 Description:
-  Stores strict_alias for consumers; this layer performs no value conversions
-  or compatibility checks. Aliases retain the original registered type ID.
+  An alias is stored like its original. strict_alias marks a distinct identity:
+  a schema change never converts silently between a strict alias and another
+  type.
 Params:
   definition_name    nonempty; copied
   out_definition_id  nullable; written only on success
-Ownership: runtime owns the copied name; no input pointer is retained.
 Errors:
   NULL runtime or definition_name asserts.
-  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an empty name or unknown original,
-  GLOBAL_FORMA_TYPE_DEFINITION_DUPLICATE for a registered name, or
-  GLOBAL_FORMA_TYPE_DEFINITION_LIMIT_REACHED at capacity. Failure changes no state.
+  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an empty name or unknown
+  original, DUPLICATE for a registered name, INCOMPLETE for a declared but
+  undefined original, or LIMIT_REACHED. Failure changes no state.
 Thread-safety: caller synchronizes access to runtime.
-Complexity:
-  O(registered definitions plus compared/copied name bytes); allocates a name.
+Complexity: O(1) expected plus name bytes; allocates a name.
 */
 extern NexusError *forma_runtime_type_definition_register_alias(FormaRuntime *runtime, const char *definition_name, FormaTypeDefinitionID original,
                                                                 boolean strict_alias, FormaTypeDefinitionID *out_definition_id);
 
 /*
 Summary: registers an alias after resolving its original type by name.
-Params:
-  definition_name    nonempty; copied
-  original_name      nonempty; borrowed for lookup
-  out_definition_id  nullable; written only on success
-Ownership: runtime owns the copied name; no input pointer is retained.
-Errors:
-  NULL runtime, definition_name or original_name asserts.
-  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an empty name,
-  GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND for an unknown original name,
-  GLOBAL_FORMA_TYPE_DEFINITION_DUPLICATE for a registered alias name, or
-  GLOBAL_FORMA_TYPE_DEFINITION_LIMIT_REACHED at capacity. Failure changes no state.
-Thread-safety: caller synchronizes access to runtime.
-Complexity:
-  O(registered definitions plus compared/copied name bytes); allocates a name.
+Errors: as forma_runtime_type_definition_register_alias, and
+  GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND for an unknown original name.
 */
 extern NexusError *forma_runtime_type_definition_register_alias_by_name(FormaRuntime *runtime, const char *definition_name, const char *original_name,
                                                                         boolean strict_alias, FormaTypeDefinitionID *out_definition_id);
 
 /*
+Summary: registers a struct name before its fields are known.
+Description:
+  A declared struct may be the target of a reference or list type, which is how
+  recursive structures are written. It gains its fields from a later
+  forma_runtime_type_definition_register_struct of the same name. Declaring a
+  registered struct again returns its ID.
+Errors:
+  NULL runtime or definition_name asserts. Returns INVALID for an empty name,
+  DUPLICATE when the name belongs to a type that is not a struct, or
+  LIMIT_REACHED.
+*/
+extern NexusError *forma_runtime_type_definition_declare_struct(FormaRuntime *runtime, const char *definition_name,
+                                                                FormaTypeDefinitionID *out_definition_id);
+
+/*
 Summary: registers a struct from ordered field descriptions.
 Description:
-  Accepts 1..255 fields with unique, nonempty, case-sensitive names and
-  previously registered type IDs. Registration copies the entire definition
-  and publishes it only after validation. The definition remains immutable.
+  Accepts 1..65535 fields with unique, nonempty, case-sensitive names. Each
+  field is aligned to its type's alignment in declaration order and the size is
+  rounded up to the largest alignment, as a C compiler lays out the same
+  members on common 64-bit ABIs. The definition is immutable once published.
 Params:
   definition_name    nonempty; copied
   ordered_fields     borrowed array of ordered_fields_count descriptions; copied
   out_definition_id  nullable; written only on success
-Ownership: runtime owns the copied type name, fields and field names.
+Ownership: runtime owns copies of the name, fields, field names and metadata.
 Errors:
   NULL runtime, definition_name, ordered_fields or field names asserts.
   Zero ordered_fields_count asserts.
-  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an empty type name or unknown field
-  type ID, GLOBAL_FORMA_TYPE_DEFINITION_DUPLICATE for a registered type name,
-  GLOBAL_FORMA_TYPE_DEFINITION_FIELD_INVALID for an empty field name or unrepresentable
-  description size, GLOBAL_FORMA_TYPE_DEFINITION_FIELD_DUPLICATE for repeated field
-  names, or GLOBAL_FORMA_TYPE_DEFINITION_LIMIT_REACHED at capacity.
-  Failure leaves the registry and output ID unchanged.
+  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an empty type name, an
+  unknown field type or a size above FORMA_TYPE_DEFINITION_SIZE_MAX,
+  INCOMPLETE for a field holding a declared but undefined struct by value,
+  DUPLICATE for a defined type name, FIELD_INVALID for an empty field name or
+  a default value the field's type cannot take, FIELD_DUPLICATE for repeated
+  field names, or LIMIT_REACHED. Failure leaves the registry unchanged.
 Thread-safety: caller synchronizes access to runtime.
-Complexity:
-  O(registered type definitions + fields squared + compared/copied name bytes).
-  Field validation is bounded by 255 fields. Allocates the type name and one
-  block containing field descriptions and their names.
+Complexity: O(fields squared plus name bytes); allocates.
 */
 extern NexusError *forma_runtime_type_definition_register_struct(FormaRuntime *runtime, const char *definition_name,
-                                                                 const FormaStructFieldDefinition *ordered_fields, uint8 ordered_fields_count,
+                                                                 const FormaStructFieldDefinition *ordered_fields, uint16 ordered_fields_count,
                                                                  FormaTypeDefinitionID *out_definition_id);
 
 /*
 Summary: registers a struct after resolving its field types by name.
-Params:
-  definition_name    nonempty; copied
-  ordered_fields     borrowed array of ordered_fields_count descriptions
-  out_definition_id  nullable; written only on success
-Ownership: runtime copies the definition; no input pointer is retained.
-Errors:
-  NULL runtime, definition_name, ordered_fields, field names or field type names
-  asserts. Zero ordered_fields_count asserts.
-  Returns GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND for an unknown field type name,
-  GLOBAL_FORMA_TYPE_DEFINITION_FIELD_INVALID for an empty field type name, or the
-  validation/capacity errors of forma_runtime_type_definition_register_struct.
-  Failure leaves the registry and output ID unchanged.
-Thread-safety: caller synchronizes access to runtime.
-Complexity:
-  O(fields times registered definitions + fields squared + compared/copied
-  name bytes). Uses bounded stack scratch; registration owns two allocations.
+Errors: as forma_runtime_type_definition_register_struct; an unknown field
+  type name returns GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND.
+Complexity: O(fields squared plus name bytes); allocates.
 */
 extern NexusError *forma_runtime_type_definition_register_struct_by_names(FormaRuntime *runtime, const char *definition_name,
                                                                           const FormaStructFieldDefinitionByName *ordered_fields,
-                                                                          uint8 ordered_fields_count, FormaTypeDefinitionID *out_definition_id);
+                                                                          uint16 ordered_fields_count, FormaTypeDefinitionID *out_definition_id);
 
-typedef enum FormaTypeDefinitionKind {
-  FTDK_PRIMITIVE,
-  FTDK_ALIAS,
-  FTDK_STRUCT,
+/*
+Summary: registers an enum stored as a 32-bit integer.
+Description: a new value is zero when zero is declared, else the first value.
+Errors:
+  NULL runtime, definition_name, values or value names, or a zero count,
+  asserts. Returns INVALID for an empty name or a repeated value,
+  FIELD_INVALID for an empty value name, FIELD_DUPLICATE for a repeated value
+  name, DUPLICATE for a registered type name, or LIMIT_REACHED.
+*/
+extern NexusError *forma_runtime_type_definition_register_enum(FormaRuntime *runtime, const char *definition_name,
+                                                               const FormaEnumValueDefinition *values, uint16 values_count,
+                                                               FormaTypeDefinitionID *out_definition_id);
 
-  FTDK_COUNT
-} FormaTypeDefinitionKind;
+/*
+Summary: registers a tagged union: a 32-bit variant index followed by the variants' shared storage.
+Params: variants  borrowed; each a name and type, metadata ignored
+Errors: as forma_runtime_type_definition_register_struct.
+*/
+extern NexusError *forma_runtime_type_definition_register_union(FormaRuntime *runtime, const char *definition_name,
+                                                                const FormaStructFieldDefinition *variants, uint16 variants_count,
+                                                                FormaTypeDefinitionID *out_definition_id);
+
+/*
+Summary: returns the fixed array type of count elements, registering it once.
+Description: its name is the element's followed by the count, as in "real32[3]".
+Errors:
+  NULL runtime or out_definition_id, or a zero count, asserts. Returns INVALID
+  for an unknown element or an oversized array, INCOMPLETE for an undefined
+  element, or LIMIT_REACHED.
+*/
+extern NexusError *forma_runtime_type_definition_register_array(FormaRuntime *runtime, FormaTypeDefinitionID element, uint32 count,
+                                                                FormaTypeDefinitionID *out_definition_id);
+
+/*
+Summary: returns the growable array type of an element type, registering it once.
+Description: its name is "list<Element>". The element may be a declared struct.
+Errors:
+  NULL runtime or out_definition_id asserts. Returns INVALID for an unknown
+  element or LIMIT_REACHED.
+*/
+extern NexusError *forma_runtime_type_definition_register_list(FormaRuntime *runtime, FormaTypeDefinitionID element,
+                                                               FormaTypeDefinitionID *out_definition_id);
+
+/*
+Summary: returns the link type to records of a struct type, registering it once.
+Description: its name is "ref<Target>". The target may be a declared struct.
+Errors:
+  NULL runtime or out_definition_id asserts. Returns INVALID for an unknown
+  target or one that is not a struct, or LIMIT_REACHED.
+*/
+extern NexusError *forma_runtime_type_definition_register_reference(FormaRuntime *runtime, FormaTypeDefinitionID target,
+                                                                    FormaTypeDefinitionID *out_definition_id);
 
 /*
 Summary: describes a registered type definition through a borrowed read-only view.
 Description:
-  Only the info member selected by definition_kind is meaningful. Primitives
-  have no info payload. Editing this copied view does not change the definition.
+  Only the info member selected by definition_kind is meaningful; primitives
+  and opaque types have none. size is zero for a declared, undefined struct.
 Ownership:
-  Names and ordered_fields remain runtime-owned, read-only and valid until
-  runtime destruction, including across later registrations. Do not free them.
+  Names and arrays remain runtime-owned, read-only and valid until runtime
+  destruction, including across later registrations. Do not free them.
 Thread-safety: borrowed data must not be used concurrently with destruction.
 */
 typedef struct FormaTypeDefinition {
   const char             *definition_name;
   FormaTypeDefinitionKind definition_kind;
+
+  FormaRepresentation representation;
+  uint32              size;
+  uint32              alignment;
 
   union {
     struct {
@@ -243,19 +458,36 @@ typedef struct FormaTypeDefinition {
 
     struct {
       const FormaStructFieldDefinition *ordered_fields;
-      uint8                             ordered_fields_count;
-    } t_struct;
+      const uint32                     *offsets;
+      uint16                            ordered_fields_count;
+    } t_struct; /* structs and unions; a union's offsets are all the payload offset */
+
+    struct {
+      const FormaEnumValueDefinition *values;
+      uint16                          values_count;
+    } t_enum;
+
+    struct {
+      FormaTypeDefinitionID element;
+      uint32                count;
+    } array;
+
+    struct {
+      FormaTypeDefinitionID element;
+    } list;
+
+    struct {
+      FormaTypeDefinitionID target;
+    } reference;
   } info;
 } FormaTypeDefinition;
 
 /*
 Summary: retrieves a type definition by ID.
 Params: out_definition  out; written only on success
-Ownership: output pointers are borrowed read-only views valid until destruction.
 Errors:
   NULL runtime or out_definition asserts.
-  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an unknown ID; output is unchanged.
-Thread-safety: synchronize with registration and destruction.
+  Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an unknown ID.
 Complexity: O(1); does not allocate.
 */
 extern NexusError *forma_runtime_type_definition_get(FormaRuntime *runtime, FormaTypeDefinitionID definition_id, FormaTypeDefinition *out_definition);
@@ -263,30 +495,32 @@ extern NexusError *forma_runtime_type_definition_get(FormaRuntime *runtime, Form
 /*
 Summary: retrieves a type definition by its case-sensitive name.
 Params: out_definition  out; written only on success
-Ownership: output pointers are borrowed read-only views valid until destruction.
 Errors:
   NULL runtime, definition_name or out_definition asserts.
-  Returns GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND for an unregistered name, including an
-  empty name; output is unchanged.
-Thread-safety: synchronize with registration and destruction.
-Complexity: O(registered type definitions plus compared name bytes); does not allocate.
+  Returns GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND for an unregistered name.
+Complexity: O(1) expected plus name bytes; does not allocate.
 */
 extern NexusError *forma_runtime_type_definition_get_by_name(FormaRuntime *runtime, const char *definition_name, FormaTypeDefinition *out_definition);
 
 /*
+Summary: finds a type's ID by name.
+Returns: TRUE and writes out_definition_id when the name is registered.
+Errors: NULL arguments assert.
+Complexity: O(1) expected plus name bytes.
+*/
+extern boolean forma_runtime_type_definition_id_find(const FormaRuntime *runtime, const char *definition_name,
+                                                     FormaTypeDefinitionID *out_definition_id);
+
+/*
 Summary: returns the registered type definition count, including built-ins.
-Returns: count in the range FBTD_COUNT..FORMA_TYPE_DEFINITIONS_REGISTERED_MAX.
 Errors: NULL runtime asserts.
-Thread-safety: synchronize with registration and destruction.
 */
 extern uint16 forma_runtime_type_definition_count_get(FormaRuntime *runtime);
 
 /*
 Summary: checks whether a case-sensitive type name is registered.
-Returns: TRUE for a registered name; FALSE otherwise, including an empty name.
 Errors: NULL runtime or definition_name asserts.
-Thread-safety: synchronize with registration and destruction.
-Complexity: O(registered type definitions plus compared name bytes); does not allocate.
+Complexity: O(1) expected plus name bytes.
 */
 extern boolean forma_runtime_type_definition_exists(FormaRuntime *runtime, const char *definition_name);
 
@@ -310,6 +544,7 @@ typedef enum FormaBuiltinTypeDefinition {
 
   FBTD_BOOLEAN,
   FBTD_TIMESTAMP,
+  FBTD_TEXT,
 
   FBTD_COUNT
 } FormaBuiltinTypeDefinition;
@@ -317,17 +552,513 @@ typedef enum FormaBuiltinTypeDefinition {
 /*
 Summary: maps built-in identities to their registered IDs in every runtime.
 Description:
-  The immutable table is valid before runtime construction. IDs identify the
-  built-ins; this layer does not interpret their numeric values or storage.
+  uint128 is a struct of lo and hi; boolean and timestamp are strict aliases of
+  uint8 and uint64; real is an alias of real32 or real64, whichever Nexus's
+  f_real is, so a document written with one converts when read with the other.
 Ownership: static library-owned table; do not free or modify it.
 */
 extern const FormaTypeDefinitionID forma_runtime_builtin_type_definition_id_table[FBTD_COUNT];
 
 /* -------------------------------------------------------------------------- */
-/* HANDLE API                                                                 */
+/* HANDLE                                                                     */
 /* -------------------------------------------------------------------------- */
 
+/*
+Summary: a document: records of registered struct types, their text and lists, and one root.
+Description:
+  There is one table per struct type. Record addresses stay fixed for the life
+  of the handle: adding records never moves existing ones.
+Thread-safety:
+  Concurrent readers are safe. A writer needs exclusive access.
+*/
 typedef struct FormaHandle FormaHandle;
 
+typedef enum FormaOpenMode {
+  FOM_READ,   /* the file must exist; changes cannot be committed */
+  FOM_WRITE,  /* the file must exist */
+  FOM_CREATE, /* open for writing, starting empty when there is no file */
+
+  FOM_COUNT
+} FormaOpenMode;
+
+typedef enum FormaVerificationLevel {
+  FVL_FULL,      /* every value is checked; safe for documents from anyone */
+  FVL_STRUCTURE, /* only the document's structure; for files this program wrote */
+
+  FVL_COUNT
+} FormaVerificationLevel;
+
+/*
+Summary: how to open a document. Zero-initialized means read with full verification.
+*/
+typedef struct FormaOpenDescriptor {
+  FormaOpenMode          mode;
+  FormaVerificationLevel verification;
+  boolean                allow_data_loss; /* commit even when the registered types hold less than the file does */
+} FormaOpenDescriptor;
+
+/*
+Summary: creates an empty in-memory document.
+Returns: the owned handle. It has no file until forma_handle_save_as.
+Ownership: borrows runtime, which must outlive the handle.
+Errors: NULL runtime asserts.
+*/
 extern FormaHandle *forma_handle_create(FormaRuntime *runtime);
-extern void         forma_handle_destroy(FormaHandle *handle);
+
+/*
+Summary: releases a handle without committing.
+Ownership: consumes handle and invalidates every pointer obtained from it.
+Errors: NULL handle asserts.
+*/
+extern void forma_handle_destroy(FormaHandle *handle);
+
+/*
+Summary: opens a document file.
+Description:
+  The file is mapped, not read. A writer takes an exclusive lock and readers a
+  shared one until the handle is destroyed. An interrupted commit is finished
+  or discarded first. Stored types are matched to registered ones by name:
+  unregistered names are registered from the document, and records of a type
+  whose definition changed are converted in memory, matching fields by name,
+  converting numbers and filling new fields with their defaults.
+Params:
+  descriptor  nullable; NULL means read with full verification
+  out_handle  out; NULL on failure
+Ownership: borrows runtime, which must outlive the handle.
+Errors:
+  NULL runtime, path or out_handle asserts. Returns OS errors, or
+  GLOBAL_FORMA_HANDLE_LOCKED, CORRUPT or UNSUPPORTED_VERSION.
+Complexity:
+  O(document) with full verification or conversion, else O(types and segments).
+*/
+extern NexusError *forma_handle_open(FormaRuntime *runtime, const char *path, const FormaOpenDescriptor *descriptor, FormaHandle **out_handle);
+
+/*
+Summary: opens a document held in memory, such as one received from elsewhere.
+Description: the bytes are copied. descriptor->mode is ignored; the handle has no file.
+Errors: as forma_handle_open.
+*/
+extern NexusError *forma_handle_open_image(FormaRuntime *runtime, const byte *image, uint_large image_size, const FormaOpenDescriptor *descriptor,
+                                           FormaHandle **out_handle);
+
+/*
+Summary: makes every change since the last commit durable, all or nothing.
+Description:
+  Changed pages are journaled, then written in place, so a crash at any point
+  leaves either the previous commit or this one. A new file, or one whose types
+  changed, is written whole beside the old and renamed over it. Pointers stay
+  valid, but one obtained for editing before the commit must be obtained again
+  before writing through it.
+Errors:
+  NULL handle asserts. Returns OS errors, or GLOBAL_FORMA_HANDLE_READ_ONLY,
+  NO_PATH, LOCKED, or DATA_LOSS when conversion dropped data and the handle was
+  not opened with allow_data_loss. After an OS error the file holds the previous
+  commit or this one.
+*/
+extern NexusError *forma_handle_commit(FormaHandle *handle);
+
+/*
+Summary: writes a compacted copy of the document to another file, replacing it atomically.
+Description: unused space left by removed records and replaced text is dropped.
+Errors: NULL arguments assert. Returns OS errors or GLOBAL_FORMA_HANDLE_LOCKED.
+*/
+extern NexusError *forma_handle_save_as(FormaHandle *handle, const char *path);
+
+/*
+Summary: returns how many bytes forma_handle_image_write needs.
+Errors: NULL handle asserts.
+*/
+extern uint_large forma_handle_image_size_get(FormaHandle *handle);
+
+/*
+Summary: writes the document in its file format into a caller buffer.
+Params: buffer  out; at least forma_handle_image_size_get bytes
+Errors: NULL arguments assert.
+*/
+extern void forma_handle_image_write(FormaHandle *handle, byte *buffer);
+
+/* Summary: TRUE when opening converted the document in a way that dropped data. */
+extern boolean forma_handle_data_loss_get(const FormaHandle *handle);
+
+/*
+Summary: names the record a reader starts from.
+Errors:
+  NULL handle asserts. Returns GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND when there
+  is no such live record, or READ_ONLY.
+*/
+extern NexusError *forma_handle_root_set(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+
+/*
+Summary: reads the root record's type and index.
+Returns: FALSE when no live root is set.
+*/
+extern boolean forma_handle_root_get(const FormaHandle *handle, FormaTypeDefinitionID *out_type, uint32 *out_index);
+
+/* -------------------------------------------------------------------------- */
+/* TABLE                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/*
+Summary: adds one record holding its fields' defaults.
+Params: out_index  out; the new record's index
+Errors:
+  NULL handle or out_index asserts. Returns GLOBAL_FORMA_HANDLE_READ_ONLY,
+  CAPACITY, or GLOBAL_FORMA_TYPE_DEFINITION_INVALID or INCOMPLETE when type is
+  not a defined struct.
+Complexity: O(record size) amortized.
+*/
+extern NexusError *forma_table_record_append(FormaHandle *handle, FormaTypeDefinitionID type, uint32 *out_index);
+
+/*
+Summary: adds records copied from an array of structs laid out like the type.
+Description:
+  The records take consecutive new indices. Text and list members must be zero:
+  fill them afterwards through the records.
+Params: records  borrowed array of count values of the type's size
+Errors:
+  As forma_table_record_append, and asserts on NULL records or a non-zero text
+  or list member.
+Complexity: O(count times record size).
+*/
+extern NexusError *forma_table_records_append(FormaHandle *handle, FormaTypeDefinitionID type, const void *records, uint32 count,
+                                              uint32 *out_first_index);
+
+/*
+Summary: copies consecutive records out into an array of structs.
+Params: out_records  out; room for count values of the type's size
+Errors:
+  NULL handle or out_records asserts. Returns
+  GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND when the range passes the table's end.
+  Removed slots are copied as they are; check them with forma_table_record_is_live.
+*/
+extern NexusError *forma_table_records_copy(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, uint32 count,
+                                            void *out_records);
+
+/*
+Summary: removes a record and releases its text and lists.
+Description:
+  Its index may be reused by a later append, so clear references to it.
+Errors:
+  NULL handle asserts. Returns GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND or READ_ONLY.
+*/
+extern NexusError *forma_table_record_remove(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+
+/*
+Summary: borrows a record for reading.
+Returns: the record, or NULL when there is no such live record.
+Ownership: borrowed until the record is removed or the handle destroyed.
+*/
+extern const void *forma_table_record_get(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+
+/*
+Summary: borrows a record for writing and marks it changed.
+Returns: the record, or NULL when there is no such live record or the handle
+  cannot be written.
+Ownership:
+  Write through it only until the next commit; obtain it again afterwards.
+*/
+extern void *forma_table_record_edit(FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+
+/* Summary: TRUE when index names a live record of the type. */
+extern boolean forma_table_record_is_live(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 index);
+
+/* Summary: one past the highest index ever used in the type's table. */
+extern uint32 forma_table_slot_count_get(const FormaHandle *handle, FormaTypeDefinitionID type);
+
+/* Summary: the number of live records of the type. */
+extern uint32 forma_table_record_count_get(const FormaHandle *handle, FormaTypeDefinitionID type);
+
+/*
+Summary: borrows the longest contiguous run of slots starting at first_index.
+Description:
+  Iterating runs reads a table as plain arrays. A run may include removed
+  slots; a table that never removes has none.
+Params: out_records  out; NULL with a zero count past the end
+Returns: the number of slots in the run.
+*/
+extern uint32 forma_table_span_get(const FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, const void **out_records);
+
+/*
+Summary: borrows a contiguous run for writing and marks all of it changed.
+Returns: as forma_table_span_get; zero when the handle cannot be written.
+*/
+extern uint32 forma_table_span_edit(FormaHandle *handle, FormaTypeDefinitionID type, uint32 first_index, void **out_records);
+
+/*
+Summary: a value snapshot of a table for constant-time access without calls.
+Description:
+  Stays usable while records are added; records added after the snapshot are
+  past its count.
+*/
+typedef struct FormaTableView {
+  byte *const *_segments;
+
+  uint32 _shift;
+  uint32 stride;
+  uint32 count; /* slots */
+} FormaTableView;
+
+/*
+Summary: snapshots a table. An unused table has a zero count.
+Errors: NULL handle asserts.
+*/
+extern FormaTableView forma_table_view_get(const FormaHandle *handle, FormaTypeDefinitionID type);
+
+/* Summary: the address of slot index in a view; index must be below its count. */
+static NEXUS_MAYBE_UNUSED const void *forma_table_view_record_get(FormaTableView view, uint32 index) {
+  uint32 group   = (index >> view._shift) + 1U;
+  uint32 segment = 31U - nexus_bits_uint32_leading_zeros(group);
+
+  return view._segments[segment] + ((uint_large)(index - (((1U << segment) - 1U) << view._shift)) * view.stride);
+}
+
+/* -------------------------------------------------------------------------- */
+/* STRING, LIST AND UNION VALUES                                              */
+/* -------------------------------------------------------------------------- */
+
+/*
+Summary: reads a text value.
+Returns:
+  A NUL-terminated string; "" when empty; NULL when the value does not name a
+  valid block, which full verification rules out.
+Ownership: borrowed until the value is set again or its record removed.
+Errors: NULL handle asserts.
+*/
+extern const char *forma_string_get(const FormaHandle *handle, FormaText value);
+
+/*
+Summary: stores a copy of text in a value that lives in this document.
+Params:
+  value  in/out; a member of a record or list element borrowed for writing
+  text   borrowed, NUL-terminated; may point into the document
+Errors:
+  NULL arguments assert. Returns GLOBAL_FORMA_HANDLE_READ_ONLY or CAPACITY;
+  the value is then unchanged.
+Complexity: O(length).
+*/
+extern NexusError *forma_string_set(FormaHandle *handle, FormaText *value, const char *text);
+
+/*
+Summary: borrows a list's elements for reading.
+Returns: the first element, or NULL when the list is empty or invalid.
+Ownership: borrowed until the list changes length or its record is removed.
+Errors: NULL handle asserts; type must be a list type.
+*/
+extern const void *forma_list_get(const FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList list);
+
+/*
+Summary: borrows a list's elements for writing and marks them changed.
+Returns: as forma_list_get, and NULL when the handle cannot be written.
+*/
+extern void *forma_list_edit(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList list);
+
+/*
+Summary: changes a list's length, keeping the elements that remain.
+Description:
+  New elements hold their type's defaults: zero (empty text and lists, null
+  links) unless the type states otherwise. Elements cut off release their text
+  and lists. Growth is geometric, so repeated appends are amortized constant
+  time, and may move the elements.
+Params: list  in/out; a member of a record borrowed for writing
+Errors:
+  NULL arguments assert; list_type must be a list type. Returns
+  GLOBAL_FORMA_HANDLE_READ_ONLY or CAPACITY, or
+  GLOBAL_FORMA_TYPE_DEFINITION_INCOMPLETE for elements of a struct with no
+  fields yet; the list is then unchanged.
+*/
+extern NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList *list, uint32 count);
+
+/*
+Summary: adds an element holding its type's defaults and borrows it for writing.
+Params: out_element  out
+Errors: as forma_list_resize.
+*/
+extern NexusError *forma_list_append(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList *list, void **out_element);
+
+/*
+Summary: switches a tagged union to another variant, releasing the old one and zeroing its storage.
+Params: value  in/out; a union member of a record borrowed for writing
+Errors:
+  NULL arguments, a non-union type or a variant out of range assert. Returns
+  GLOBAL_FORMA_HANDLE_READ_ONLY.
+*/
+extern NexusError *forma_union_select(FormaHandle *handle, FormaTypeDefinitionID union_type, void *value, uint32 variant);
+
+/* -------------------------------------------------------------------------- */
+/* FIELD                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/*
+Summary: a resolved location inside a struct: find it once, then read and write by offset.
+*/
+typedef struct FormaField {
+  uint32                offset;
+  FormaTypeDefinitionID type_definition_id;
+  uint16                representation; /* a FormaRepresentation */
+} FormaField;
+
+/*
+Summary: resolves a field, or a dotted path through nested structs, to its location.
+Params:
+  path       for example "position.x"
+  out_field  out; written only on success
+Errors:
+  NULL arguments assert. Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID when
+  type is not a struct and NOT_FOUND for an unknown field.
+Complexity: O(path length plus fields).
+*/
+extern NexusError *forma_field_resolve(FormaRuntime *runtime, FormaTypeDefinitionID type, const char *path, FormaField *out_field);
+
+/* Summary: the address of a field inside a record borrowed for writing. */
+static NEXUS_MAYBE_UNUSED void *forma_field_pointer_get(void *record, FormaField field) {
+  return (byte *)record + field.offset;
+}
+
+/*
+Summary: reads any numeric field, enum, boolean or link as a real64.
+Returns: the value; zero for a field that is not a number.
+*/
+extern real64 forma_field_number_get(const void *record, FormaField field);
+
+/*
+Summary: writes a number into a numeric field, enum, boolean or link, saturating at the type's limits.
+Errors: a field that is not a number asserts.
+*/
+extern void forma_field_number_set(void *record, FormaField field, real64 number);
+
+/* -------------------------------------------------------------------------- */
+/* TRANSFORM                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/*
+Summary: where one field lives in a client struct that is laid out differently from the type.
+Description:
+  representation is the client member's. FFR_TEXT means a `const char *`
+  member; FFR_STRUCT and FFR_ARRAY members must be laid out like the field.
+*/
+typedef struct FormaBinding {
+  const char         *field_name;
+  uint32              offset;
+  FormaRepresentation representation;
+} FormaBinding;
+
+/* Summary: a compiled copy plan between a struct type and a client struct. */
+typedef struct FormaTransform FormaTransform;
+
+/*
+Summary: compiles a plan that moves records between a client struct and a type.
+Params: struct_size  the client struct's size, its array stride
+Errors:
+  NULL arguments or a zero count asserts. Returns
+  GLOBAL_FORMA_TYPE_DEFINITION_INVALID for a type that is not a struct or a
+  binding incompatible with its field, and NOT_FOUND for an unknown field.
+Ownership: caller releases with forma_transform_destroy; borrows runtime.
+*/
+extern NexusError *forma_transform_create(FormaRuntime *runtime, FormaTypeDefinitionID type, const FormaBinding *bindings, uint16 bindings_count,
+                                          uint32 struct_size, FormaTransform **out_transform);
+
+/* Summary: releases a plan. NULL is a no-op. */
+extern void forma_transform_destroy(FormaTransform *transform);
+
+/*
+Summary: appends a record for each client struct.
+Description: unbound fields take their defaults; bound text is copied in.
+Errors: as forma_table_record_append and forma_string_set.
+Complexity: O(count times record size).
+*/
+extern NexusError *forma_transform_records_import(const FormaTransform *transform, FormaHandle *handle, const void *structs, uint32 count,
+                                                  uint32 *out_first_index);
+
+/*
+Summary: copies consecutive live records out into client structs.
+Description:
+  Bound text members borrow from the document, as forma_string_get does.
+  Unbound bytes of each struct are left as they were.
+Errors: returns GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND for a removed or missing record.
+*/
+extern NexusError *forma_transform_records_export(const FormaTransform *transform, const FormaHandle *handle, uint32 first_index, uint32 count,
+                                                  void *out_structs);
+
+/* -------------------------------------------------------------------------- */
+/* VERIFY                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/*
+Summary: checks every value in the document, and that the allocator's bookkeeping agrees with them.
+Errors: NULL handle asserts. Returns GLOBAL_FORMA_HANDLE_CORRUPT naming the first fault. Lists held
+  within lists more than 4096 deep are a fault, so a document built deeper than that opens only with
+  FVL_STRUCTURE.
+Complexity: O(document).
+*/
+extern NexusError *forma_verify_handle(const FormaHandle *handle);
+
+/* -------------------------------------------------------------------------- */
+/* SOURCE TEXT                                                                */
+/* -------------------------------------------------------------------------- */
+
+/*
+Annotations for declarations that are both compiled as C and read by
+forma_parser_declarations_register; the compiler ignores the facts they state.
+*/
+#define FORMA_DEFAULT(value)
+#define FORMA_UNIT(text)
+#define FORMA_RANGE(minimum, maximum)
+#define FORMA_STRICT
+#define FORMA_OPAQUE(name, size, alignment)                                                                                                          \
+  typedef struct name {                                                                                                                              \
+    byte bytes[size];                                                                                                                                \
+  } name
+#define FORMA_LIST(type) FormaList
+#define FORMA_REF(type)  FormaReference
+
+/*
+Summary: registers the types declared in C-like source.
+Description:
+  Accepts struct, enum, union (tagged) and typedef declarations of them, the C
+  scalar types with fixed widths, Nexus and stdint names, fixed arrays,
+  `T *name` as a link and `char *name` as text, the extensions text, list<T>
+  and ref<T> (also FORMA_LIST(T), FORMA_REF(T), FormaText), and the
+  annotations FORMA_DEFAULT(v), FORMA_UNIT("u") and FORMA_RANGE(a, b).
+  "typedef T Name FORMA_STRICT;" declares a strict alias and
+  "FORMA_OPAQUE(Name, size, alignment);" an opaque type without hooks.
+  Comments before a field become its comment; preprocessor lines are skipped.
+  `long`, `size_t` and bit fields are rejected because their size differs
+  between machines.
+Params: source  borrowed, NUL-terminated
+Errors:
+  NULL arguments assert. Returns a FORMA_SOURCE code naming the line, or a
+  type registration error. Types declared before the fault stay registered.
+*/
+extern NexusError *forma_parser_declarations_register(FormaRuntime *runtime, const char *source);
+
+/*
+Summary: appends a document as readable text: its types, records and root.
+Errors: NULL arguments assert. Returns the builder's error.
+Complexity: O(document).
+*/
+extern NexusError *forma_format_write(const FormaHandle *handle, NexusStringBuilder *builder);
+
+/*
+Summary: builds an in-memory document from forma_format_write's text.
+Description: types named in the text are registered unless they already are.
+Params: out_handle  out; NULL on failure
+Errors:
+  NULL arguments assert. Returns a FORMA_SOURCE code naming the line, or a
+  registration or handle error.
+*/
+extern NexusError *forma_format_read(FormaRuntime *runtime, const char *text, FormaHandle **out_handle);
+
+/*
+Summary: appends a C header declaring the types as structs with explicit padding, typed accessors and layout checks.
+Description:
+  Includes every type the listed ones need. The structs match the document
+  layout on every architecture with 8-bit bytes and IEEE floating point; the
+  header also registers the types at run time.
+Params: prefix  identifier prefix of the generated functions
+Errors:
+  NULL arguments asserts. Returns GLOBAL_FORMA_TYPE_DEFINITION_INVALID for an
+  unknown ID, GLOBAL_FORMA_SOURCE_UNSUPPORTED for a type name that is not a C
+  identifier, or the builder's error.
+*/
+extern NexusError *forma_codegen_header_write(FormaRuntime *runtime, const FormaTypeDefinitionID *types, uint16 types_count, const char *prefix,
+                                              NexusStringBuilder *builder);

@@ -1,0 +1,812 @@
+#include <nexus.h>
+
+#include "../forma.h"
+#include "./f_internal.h"
+
+/* ---------------------------------------------------------------------------- */
+/* MATCHING                                                                     */
+/* ---------------------------------------------------------------------------- */
+
+/* The name that keeps a type from converting silently: a strict alias's or an opaque's, or none. */
+static void f_transform_identity_get(const FormaRuntime *runtime, FormaTypeDefinitionID type, char *out_name) {
+  const FormaRuntimeTypeDefinition *definition = forma_runtime_type_get(runtime, type);
+
+  while (definition->definition_kind == FTDK_ALIAS && !definition->info.alias.strict) {
+    type       = definition->info.alias.alias_of;
+    definition = forma_runtime_type_get(runtime, type);
+  }
+
+  if (definition->definition_kind == FTDK_ALIAS || definition->definition_kind == FTDK_OPAQUE) {
+    forma_schema_name_get(runtime, type, out_name);
+  } else {
+    out_name[0] = '\0';
+  }
+}
+
+static boolean f_transform_identities_match(const FormaRuntime *first, FormaTypeDefinitionID first_type, const FormaRuntime *second,
+                                            FormaTypeDefinitionID second_type) {
+  char first_name[F_NAME_SIZE_MAX + 32U];
+  char second_name[F_NAME_SIZE_MAX + 32U];
+
+  f_transform_identity_get(first, first_type, first_name);
+  f_transform_identity_get(second, second_type, second_name);
+
+  return nexus_strings_string_equals(first_name, second_name);
+}
+
+static boolean f_transform_names_match(const FormaRuntime *first, FormaTypeDefinitionID first_type, const FormaRuntime *second,
+                                       FormaTypeDefinitionID second_type) {
+  char first_name[F_NAME_SIZE_MAX + 32U];
+  char second_name[F_NAME_SIZE_MAX + 32U];
+
+  forma_schema_name_get(first, first_type, first_name);
+  forma_schema_name_get(second, second_type, second_name);
+
+  return nexus_strings_string_equals(first_name, second_name);
+}
+
+/* Pairs being compared further up are assumed to match, which ends recursion through lists. */
+typedef struct FormaTransformPairs {
+  FormaTypeDefinitionID first[F_VALUE_DEPTH_MAX];
+  FormaTypeDefinitionID second[F_VALUE_DEPTH_MAX];
+  uint32                count;
+} FormaTransformPairs;
+
+static boolean f_transform_match(const FormaRuntime *first, FormaTypeDefinitionID first_type, const FormaRuntime *second,
+                                 FormaTypeDefinitionID second_type, FormaTransformPairs *pairs) {
+  const FormaRuntimeTypeDefinition *a;
+  const FormaRuntimeTypeDefinition *b;
+  boolean                           matched = TRUE;
+  uint32                            i;
+  uint32                            j;
+
+  if (!f_transform_identities_match(first, first_type, second, second_type)) {
+    return FALSE;
+  }
+
+  first_type  = forma_runtime_type_get(first, first_type)->base;
+  second_type = forma_runtime_type_get(second, second_type)->base;
+  a           = forma_runtime_type_get(first, first_type);
+  b           = forma_runtime_type_get(second, second_type);
+
+  if (a->representation != b->representation || a->size != b->size) {
+    return FALSE;
+  }
+
+  for (i = 0U; i < pairs->count; i++) {
+    if (pairs->first[i] == first_type && pairs->second[i] == second_type) {
+      return TRUE;
+    }
+  }
+
+  if (pairs->count == F_VALUE_DEPTH_MAX) {
+    return FALSE;
+  }
+
+  pairs->first[pairs->count]  = first_type;
+  pairs->second[pairs->count] = second_type;
+  pairs->count++;
+
+  switch (a->representation) {
+  case FFR_ENUM:
+    matched = (boolean)(a->info.t_enum.values_count == b->info.t_enum.values_count);
+    for (i = 0U; matched && i < a->info.t_enum.values_count; i++) {
+      matched = (boolean)(a->info.t_enum.values[i].value == b->info.t_enum.values[i].value &&
+                          nexus_strings_string_equals(a->info.t_enum.values[i].name, b->info.t_enum.values[i].name));
+    }
+    break;
+  case FFR_STRUCT:
+  case FFR_UNION:
+    j       = a->info.t_struct.ordered_fields_count;
+    matched = (boolean)(j == b->info.t_struct.ordered_fields_count);
+    for (i = 0U; matched && i < j; i++) {
+      matched = (boolean)(a->info.t_struct.offsets[i] == b->info.t_struct.offsets[i] &&
+                          nexus_strings_string_equals(a->info.t_struct.ordered_fields[i].name, b->info.t_struct.ordered_fields[i].name) &&
+                          f_transform_match(first, a->info.t_struct.ordered_fields[i].type_definition_id, second,
+                                            b->info.t_struct.ordered_fields[i].type_definition_id, pairs));
+    }
+    break;
+  case FFR_ARRAY:
+    matched = (boolean)(a->info.array.count == b->info.array.count &&
+                        f_transform_match(first, a->info.array.element, second, b->info.array.element, pairs));
+    break;
+  case FFR_LIST:
+    matched = f_transform_match(first, a->info.list.element, second, b->info.list.element, pairs);
+    break;
+  case FFR_REFERENCE:
+    matched = f_transform_names_match(first, a->info.reference.target, second, b->info.reference.target);
+    break;
+  case FFR_OPAQUE:
+    matched = (boolean)(a->alignment == b->alignment);
+    break;
+  default:
+    break;
+  }
+
+  pairs->count--;
+
+  return matched;
+}
+
+boolean forma_transform_types_match(const FormaRuntime *first, FormaTypeDefinitionID first_type, const FormaRuntime *second,
+                                    FormaTypeDefinitionID second_type) {
+  FormaTransformPairs pairs;
+
+  pairs.count = 0U;
+
+  return f_transform_match(first, first_type, second, second_type, &pairs);
+}
+
+/* ---------------------------------------------------------------------------- */
+/* CONVERTING                                                                   */
+/* ---------------------------------------------------------------------------- */
+
+typedef struct FormaTransformCopy {
+  const FormaHandle *source;
+  FormaHandle       *destination;
+  boolean            data_loss;
+} FormaTransformCopy;
+
+static boolean f_transform_is_number(FormaRepresentation representation) {
+  return (boolean)(representation <= FFR_REAL64 || representation == FFR_ENUM);
+}
+
+/* Converts a number or enum, noting when the value cannot be carried exactly. */
+static void f_transform_number_convert(FormaTransformCopy *copy, FormaTypeDefinitionID source_type, const byte *source_value,
+                                       FormaTypeDefinitionID destination_type, byte *destination_value) {
+  const FormaRuntimeTypeDefinition *from;
+  const FormaRuntimeTypeDefinition *target;
+  FormaField                        from_field = {0U, 0U, 0U};
+  FormaField                        to_field   = {0U, 0U, 0U};
+  uint32                            i;
+  uint32                            j;
+
+  from   = forma_runtime_type_get(copy->source->runtime, forma_runtime_type_get(copy->source->runtime, source_type)->base);
+  target = forma_runtime_type_get(copy->destination->runtime, forma_runtime_type_get(copy->destination->runtime, destination_type)->base);
+
+  from_field.representation = (uint16)from->representation;
+  to_field.representation   = (uint16)target->representation;
+
+  if (forma_runtime_type_get(copy->destination->runtime, destination_type)->is_boolean) {
+    to_field.type_definition_id = FBTD_BOOLEAN;
+  }
+
+  if (target->representation == FFR_ENUM) {
+    const char *name = NULL;
+    real64      number;
+
+    number = forma_field_number_get(source_value, from_field);
+
+    for (i = 0U; from->representation == FFR_ENUM && i < from->info.t_enum.values_count; i++) {
+      if ((real64)from->info.t_enum.values[i].value == number) {
+        name = from->info.t_enum.values[i].name;
+      }
+    }
+
+    /* Enum values keep their names across versions; plain numbers must be declared values. */
+    for (j = 0U; j < target->info.t_enum.values_count; j++) {
+      if (name != NULL ? nexus_strings_string_equals(target->info.t_enum.values[j].name, name)
+                       : (real64)target->info.t_enum.values[j].value == number) {
+        *(int32 *)(void *)destination_value = target->info.t_enum.values[j].value;
+
+        return;
+      }
+    }
+
+    copy->data_loss = TRUE;
+
+    return;
+  }
+
+  if (from->representation <= FFR_INT64 && target->representation <= FFR_INT64) {
+    boolean negative;
+    uint64  magnitude;
+    uint64  limit;
+    uint64  minimum_magnitude;
+    int64   signed_value = 0;
+    uint64  value        = 0U;
+
+    /* Integers are carried as integers: a double would round large ones. */
+    switch (from->representation) {
+    case FFR_UINT8:
+      value = *source_value;
+      break;
+    case FFR_UINT16:
+      value = *(const uint16 *)(const void *)source_value;
+      break;
+    case FFR_UINT32:
+      value = *(const uint32 *)(const void *)source_value;
+      break;
+    case FFR_UINT64:
+      value = *(const uint64 *)(const void *)source_value;
+      break;
+    case FFR_INT8:
+      signed_value = (int64) * (const int8 *)source_value;
+      break;
+    case FFR_INT16:
+      signed_value = *(const int16 *)(const void *)source_value;
+      break;
+    case FFR_INT32:
+      signed_value = *(const int32 *)(const void *)source_value;
+      break;
+    default:
+      signed_value = *(const int64 *)(const void *)source_value;
+      break;
+    }
+
+    negative  = (boolean)(from->representation >= FFR_INT8 && signed_value < 0);
+    magnitude = value;
+
+    if (from->representation >= FFR_INT8) {
+      magnitude = negative ? 0U - (uint64)signed_value : (uint64)signed_value;
+    }
+
+    if (target->representation <= FFR_UINT64) {
+      limit             = target->size == 8U ? UINT64_MAX_VAL : ((uint64)1U << (target->size * 8U)) - 1U;
+      minimum_magnitude = 0U;
+    } else {
+      limit             = ((uint64)1U << (target->size * 8U - 1U)) - 1U;
+      minimum_magnitude = limit + 1U;
+    }
+
+    if (forma_runtime_type_get(copy->destination->runtime, destination_type)->is_boolean) {
+      limit = 1U;
+    }
+
+    if (magnitude > (negative ? minimum_magnitude : limit)) {
+      copy->data_loss = TRUE;
+      magnitude       = negative ? minimum_magnitude : limit;
+    }
+
+    value = negative ? 0U - magnitude : magnitude;
+
+    if (target->size == 1U) {
+      *destination_value = (byte)value;
+    } else if (target->size == 2U) {
+      *(uint16 *)(void *)destination_value = (uint16)value;
+    } else if (target->size == 4U) {
+      *(uint32 *)(void *)destination_value = (uint32)value;
+    } else {
+      *(uint64 *)(void *)destination_value = value;
+    }
+
+    return;
+  }
+
+  {
+    real64 number = forma_field_number_get(source_value, from_field);
+
+    forma_field_number_set(destination_value, to_field, number);
+
+    /* NaN is carried by the reals and compares unequal to itself. */
+    if (forma_field_number_get(destination_value, to_field) != number && number == number) {
+      copy->data_loss = TRUE;
+    }
+  }
+}
+
+static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaTypeDefinitionID source_type, const byte *source_value,
+                                             FormaTypeDefinitionID destination_type, byte *destination_value, uint32 depth) {
+  const FormaRuntime               *source_runtime      = copy->source->runtime;
+  const FormaRuntime               *destination_runtime = copy->destination->runtime;
+  const FormaRuntimeTypeDefinition *from;
+  const FormaRuntimeTypeDefinition *target;
+  NexusError                       *error     = NEXUS_PROGRAM_ERROR_SUCCESS();
+  FormaTypeDefinitionID             from_base = forma_runtime_type_get(source_runtime, source_type)->base;
+  FormaTypeDefinitionID             to_base   = forma_runtime_type_get(destination_runtime, destination_type)->base;
+  uint32                            i;
+  uint32                            j;
+
+  from   = forma_runtime_type_get(source_runtime, from_base);
+  target = forma_runtime_type_get(destination_runtime, to_base);
+
+  if (from->representation == FFR_OPAQUE && target->representation == FFR_OPAQUE &&
+      f_transform_names_match(source_runtime, from_base, destination_runtime, to_base)) {
+    if (from->size != target->size || from->alignment != target->alignment) {
+      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_DATA_LOSS, "the opaque type '%s' changed size, which only its owner can convert",
+                                         target->definition_name);
+    }
+
+    nexus_memory_bytes_copy(source_value, destination_value, target->size);
+
+    return error;
+  }
+
+  /* An opaque type's number hooks are its owner's consent to convert it. */
+  if (from->representation == FFR_OPAQUE && from->info.opaque.to_number != NULL && f_transform_is_number(target->representation)) {
+    real64     number = from->info.opaque.to_number(source_value, from->info.opaque.user_data);
+    FormaField field  = {0U, 0U, 0U};
+
+    field.representation = (uint16)target->representation;
+    forma_field_number_set(destination_value, field, number);
+
+    return error;
+  }
+
+  if (target->representation == FFR_OPAQUE && target->info.opaque.from_number != NULL && f_transform_is_number(from->representation)) {
+    FormaField field = {0U, 0U, 0U};
+
+    field.representation = (uint16)from->representation;
+    target->info.opaque.from_number(destination_value, forma_field_number_get(source_value, field), target->info.opaque.user_data);
+
+    return error;
+  }
+
+  if (!f_transform_identities_match(source_runtime, source_type, destination_runtime, destination_type)) {
+    copy->data_loss = TRUE;
+
+    return error;
+  }
+
+  if (f_transform_is_number(from->representation) && f_transform_is_number(target->representation)) {
+    f_transform_number_convert(copy, source_type, source_value, destination_type, destination_value);
+
+    return error;
+  }
+
+  if (from->representation != target->representation || depth >= F_LIST_DEPTH_MAX) {
+    copy->data_loss = TRUE;
+
+    return error;
+  }
+
+  switch (target->representation) {
+  case FFR_TEXT: {
+    const char *text = forma_string_get(copy->source, *(const FormaText *)(const void *)source_value);
+
+    if (text == NULL) {
+      copy->data_loss = TRUE;
+
+      return error;
+    }
+
+    return forma_string_set(copy->destination, (FormaText *)(void *)destination_value, text);
+  }
+  case FFR_STRUCT: {
+    uint32 matched = 0U;
+
+    for (i = 0U; i < target->info.t_struct.ordered_fields_count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
+      /* Unchanged structs keep their field order, so the same position is tried first. */
+      for (j = 0U; j < from->info.t_struct.ordered_fields_count; j++) {
+        uint32 at = (i + j) % from->info.t_struct.ordered_fields_count;
+
+        if (nexus_strings_string_equals(from->info.t_struct.ordered_fields[at].name, target->info.t_struct.ordered_fields[i].name)) {
+          error = f_transform_value_convert(
+              copy, from->info.t_struct.ordered_fields[at].type_definition_id, source_value + from->info.t_struct.offsets[at],
+              target->info.t_struct.ordered_fields[i].type_definition_id, destination_value + target->info.t_struct.offsets[i], depth);
+          matched++;
+          break;
+        }
+      }
+    }
+
+    if (matched < from->info.t_struct.ordered_fields_count) {
+      copy->data_loss = TRUE;
+    }
+
+    return error;
+  }
+  case FFR_UNION: {
+    uint32 variant = *(const uint32 *)(const void *)source_value;
+
+    for (i = 0U; variant < from->info.t_struct.ordered_fields_count && i < target->info.t_struct.ordered_fields_count; i++) {
+      if (nexus_strings_string_equals(from->info.t_struct.ordered_fields[variant].name, target->info.t_struct.ordered_fields[i].name)) {
+        error = forma_union_select(copy->destination, destination_type, destination_value, i);
+
+        return error->code != GLOBAL_NEXUS_ERROR_SUCCESS
+                   ? error
+                   : f_transform_value_convert(
+                         copy, from->info.t_struct.ordered_fields[variant].type_definition_id, source_value + from->info.t_struct.offsets[variant],
+                         target->info.t_struct.ordered_fields[i].type_definition_id, destination_value + target->info.t_struct.offsets[i], depth);
+      }
+    }
+
+    copy->data_loss = TRUE;
+
+    return error;
+  }
+  case FFR_ARRAY: {
+    FormaTypeDefinitionID from_element = from->info.array.element;
+    FormaTypeDefinitionID to_element   = target->info.array.element;
+    uint32                from_size    = forma_runtime_type_get(source_runtime, from_element)->size;
+    uint32                to_size      = forma_runtime_type_get(destination_runtime, to_element)->size;
+    uint32                count        = from->info.array.count < target->info.array.count ? from->info.array.count : target->info.array.count;
+
+    for (i = 0U; i < count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
+      error = f_transform_value_convert(copy, from_element, source_value + ((uint_large)i * from_size), to_element,
+                                        destination_value + ((uint_large)i * to_size), depth);
+    }
+
+    if (from->info.array.count > target->info.array.count) {
+      copy->data_loss = TRUE;
+    }
+
+    return error;
+  }
+  case FFR_LIST: {
+    const FormaList      *from_list    = (const FormaList *)(const void *)source_value;
+    FormaList            *to_list      = (FormaList *)(void *)destination_value;
+    FormaTypeDefinitionID from_element = from->info.list.element;
+    FormaTypeDefinitionID to_element   = target->info.list.element;
+    const byte           *from_data;
+    byte                 *to_data;
+    uint32                from_size;
+    uint32                to_size;
+
+    if (from_list->count == 0U) {
+      return forma_list_resize(copy->destination, destination_type, to_list, 0U);
+    }
+
+    from_data = (const byte *)forma_list_get(copy->source, source_type, *from_list);
+
+    if (from_data == NULL) {
+      copy->data_loss = TRUE;
+
+      return error;
+    }
+
+    error = forma_list_resize(copy->destination, destination_type, to_list, from_list->count);
+    if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+      return error;
+    }
+
+    to_data   = (byte *)forma_list_edit(copy->destination, destination_type, *to_list);
+    from_size = forma_runtime_type_get(source_runtime, from_element)->size;
+    to_size   = forma_runtime_type_get(destination_runtime, to_element)->size;
+
+    for (i = 0U; i < from_list->count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
+      error = f_transform_value_convert(copy, from_element, from_data + ((uint_large)i * from_size), to_element, to_data + ((uint_large)i * to_size),
+                                        depth + 1U);
+    }
+
+    return error;
+  }
+  case FFR_REFERENCE:
+    if (f_transform_names_match(source_runtime, from->info.reference.target, destination_runtime, target->info.reference.target)) {
+      *(FormaReference *)(void *)destination_value = *(const FormaReference *)(const void *)source_value;
+    } else {
+      copy->data_loss = TRUE;
+    }
+
+    return error;
+  default:
+    copy->data_loss = TRUE;
+
+    return error;
+  }
+}
+
+/* Copies one table into the destination, keeping every record at its index so links stay true. */
+static NexusError *f_transform_table_copy(FormaTransformCopy *copy, const FormaTable *source_table) {
+  const FormaHandle    *source      = copy->source;
+  FormaHandle          *destination = copy->destination;
+  FormaTable           *table;
+  FormaTypeDefinitionID type;
+  NexusError           *error;
+  uint32                slot;
+
+  error = forma_schema_types_adopt(destination->runtime, source->runtime, source_table->type, &type);
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  error = forma_storage_table_ensure(destination, type, &table);
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    /* The program now uses the name for something that cannot hold records. */
+    if (error->code == GLOBAL_FORMA_TYPE_DEFINITION_INVALID || error->code == GLOBAL_FORMA_TYPE_DEFINITION_INCOMPLETE) {
+      copy->data_loss = (boolean)(copy->data_loss || source_table->record_count > 0U);
+
+      return NEXUS_PROGRAM_ERROR_SUCCESS();
+    }
+
+    return error;
+  }
+
+  error = forma_storage_table_reserve(destination, table, source_table->slot_count);
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  table->slot_count = source_table->slot_count;
+
+  for (slot = 0U; slot < source_table->slot_count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; slot++) {
+    const byte *from;
+    byte       *target;
+    uint32      segment;
+    uint32      local;
+
+    from = forma_storage_table_slot(source_table, slot, &segment, &local);
+
+    if ((forma_storage_table_live_bits(source_table, segment)[local / 64U] & ((uint64)1U << (local % 64U))) == 0U) {
+      continue;
+    }
+
+    target = forma_storage_table_slot(table, slot, &segment, &local);
+    forma_storage_table_live_bits(table, segment)[local / 64U] |= (uint64)1U << (local % 64U);
+    table->record_count++;
+
+    error = forma_storage_value_initialize(destination, table->type, target);
+    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+      error = f_transform_value_convert(copy, source_table->type, from, table->type, target, 0U);
+    }
+  }
+
+  return error;
+}
+
+NexusError *forma_transform_document_copy(const FormaHandle *source, FormaHandle *destination, boolean *out_data_loss) {
+  FormaTransformCopy copy;
+  NexusError        *error = NEXUS_PROGRAM_ERROR_SUCCESS();
+  uint32             i;
+
+  copy.source      = source;
+  copy.destination = destination;
+  copy.data_loss   = FALSE;
+
+  for (i = 0U; i < source->tables_capacity && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
+    if (source->tables[i] != NULL) {
+      error = f_transform_table_copy(&copy, source->tables[i]);
+    }
+  }
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && source->has_root) {
+    FormaTypeDefinitionID type;
+
+    error = forma_schema_types_adopt(destination->runtime, source->runtime, source->root_type, &type);
+
+    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && forma_table_record_is_live(destination, type, source->root_index)) {
+      destination->root_type  = forma_runtime_type_get(destination->runtime, type)->base;
+      destination->root_index = source->root_index;
+      destination->has_root   = TRUE;
+    }
+  }
+
+  *out_data_loss = copy.data_loss;
+
+  return error;
+}
+
+/* ---------------------------------------------------------------------------- */
+/* CLIENT STRUCTS                                                               */
+/* ---------------------------------------------------------------------------- */
+
+typedef enum FormaTransformOperationKind {
+  FTOK_COPY,
+  FTOK_NUMBER,
+  FTOK_TEXT
+} FormaTransformOperationKind;
+
+typedef struct FormaTransformOperation {
+  FormaTransformOperationKind kind;
+
+  uint32     size;
+  FormaField record; /* in the document */
+  FormaField member; /* in the client struct */
+} FormaTransformOperation;
+
+struct FormaTransform {
+  FormaRuntime         *runtime;
+  FormaTypeDefinitionID type;
+  uint32                struct_size;
+  uint32                operations_count;
+
+  FormaTransformOperation operations[1]; /* operations_count of them */
+};
+
+/* Bytes of a number of this representation in a client struct; zero for others. */
+static uint32 f_transform_number_size_get(FormaRepresentation representation) {
+  static const uint32 sizes[] = {1U, 2U, 4U, 8U, 1U, 2U, 4U, 8U, 4U, 8U};
+
+  if (representation <= FFR_REAL64) {
+    return sizes[representation];
+  }
+
+  return representation == FFR_ENUM || representation == FFR_REFERENCE ? 4U : 0U;
+}
+
+NexusError *forma_transform_create(FormaRuntime *runtime, FormaTypeDefinitionID type, const FormaBinding *bindings, uint16 bindings_count,
+                                   uint32 struct_size, FormaTransform **out_transform) {
+  const FormaRuntimeTypeDefinition *definition;
+  FormaTransform                   *transform;
+  NexusError                       *error;
+  uint32                            i;
+  uint32                            j;
+  uint32                            written;
+
+  NEXUS_PROGRAM_PRECONDITION(runtime != NULL, "runtime must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(bindings != NULL, "bindings must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(bindings_count > 0U, "bindings_count must be greater than zero");
+  NEXUS_PROGRAM_PRECONDITION(struct_size > 0U, "struct_size must be greater than zero");
+  NEXUS_PROGRAM_PRECONDITION(out_transform != NULL, "out_transform must not be NULL");
+
+  *out_transform = NULL;
+
+  if (type >= nexus_data_slabbed_list_length_get(runtime->type_definitions) ||
+      forma_runtime_type_get(runtime, forma_runtime_type_get(runtime, type)->base)->definition_kind != FTDK_STRUCT) {
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_TYPE_DEFINITION_INVALID, "a transform needs a struct type");
+  }
+
+  transform =
+      (FormaTransform *)nexus_memory_allocate(NEXUS_SIZEOF(*transform) + ((uint_large)(bindings_count - 1U) * NEXUS_SIZEOF(FormaTransformOperation)));
+  transform->runtime     = runtime;
+  transform->type        = forma_runtime_type_get(runtime, type)->base;
+  transform->struct_size = struct_size;
+
+  error = NEXUS_PROGRAM_ERROR_SUCCESS();
+
+  for (i = 0U; i < bindings_count; i++) {
+    FormaTransformOperation *operation = transform->operations + i;
+    FormaRepresentation      field;
+    FormaRepresentation      member = bindings[i].representation;
+    uint32                   member_size;
+
+    NEXUS_PROGRAM_PRECONDITION(bindings[i].field_name != NULL, "field_name must not be NULL");
+
+    error = forma_field_resolve(runtime, transform->type, bindings[i].field_name, &operation->record);
+    if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+      break;
+    }
+
+    field                                = (FormaRepresentation)operation->record.representation;
+    definition                           = forma_runtime_type_get(runtime, operation->record.type_definition_id);
+    member_size                          = f_transform_number_size_get(member);
+    operation->member.offset             = bindings[i].offset;
+    operation->member.representation     = (uint16)member;
+    operation->member.type_definition_id = FBTD_COUNT;
+    operation->size                      = definition->size;
+
+    if (member_size != 0U && f_transform_number_size_get(field) != 0U) {
+      /* The same bytes mean the same number; booleans are normalized like any conversion. */
+      boolean same = (boolean)(member_size == definition->size && !definition->is_boolean &&
+                               (member == field || (field == FFR_ENUM && member == FFR_INT32) || (field == FFR_REFERENCE && member == FFR_UINT32)));
+
+      operation->kind = same ? FTOK_COPY : FTOK_NUMBER;
+    } else if (field == FFR_TEXT && member == FFR_TEXT) {
+      operation->kind = FTOK_TEXT;
+      member_size     = (uint32)NEXUS_SIZEOF(const char *);
+    } else if (field == member && (field == FFR_STRUCT || field == FFR_ARRAY || field == FFR_OPAQUE) && !definition->holds_storage) {
+      operation->kind = FTOK_COPY;
+      member_size     = definition->size;
+    } else {
+      error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_TYPE_DEFINITION_INVALID, "the member bound to '%s' cannot hold it", bindings[i].field_name);
+      break;
+    }
+
+    if (bindings[i].offset > struct_size || member_size > struct_size - bindings[i].offset) {
+      error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_TYPE_DEFINITION_INVALID, "the member bound to '%s' leaves the struct", bindings[i].field_name);
+      break;
+    }
+  }
+
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    nexus_memory_deallocate(transform);
+
+    return error;
+  }
+
+  /* In record order, neighbouring copies become one. */
+  for (i = 1U; i < bindings_count; i++) {
+    FormaTransformOperation held = transform->operations[i];
+
+    for (j = i; j > 0U && transform->operations[j - 1U].record.offset > held.record.offset; j--) {
+      transform->operations[j] = transform->operations[j - 1U];
+    }
+
+    transform->operations[j] = held;
+  }
+
+  written = 0U;
+
+  for (i = 1U; i < bindings_count; i++) {
+    FormaTransformOperation *last = transform->operations + written;
+    FormaTransformOperation *next = transform->operations + i;
+
+    if (last->kind == FTOK_COPY && next->kind == FTOK_COPY && last->record.offset + last->size == next->record.offset &&
+        last->member.offset + last->size == next->member.offset) {
+      last->size += next->size;
+    } else {
+      transform->operations[++written] = *next;
+    }
+  }
+
+  transform->operations_count = written + 1U;
+  *out_transform              = transform;
+
+  return NEXUS_PROGRAM_ERROR_SUCCESS();
+}
+
+void forma_transform_destroy(FormaTransform *transform) {
+  if (transform != NULL) {
+    nexus_memory_deallocate(transform);
+  }
+}
+
+NexusError *forma_transform_records_import(const FormaTransform *transform, FormaHandle *handle, const void *structs, uint32 count,
+                                           uint32 *out_first_index) {
+  const byte *source = (const byte *)structs;
+  FormaTable *table;
+  NexusError *error;
+  uint32      first;
+  uint32      i;
+  uint32      j;
+
+  NEXUS_PROGRAM_PRECONDITION(transform != NULL, "transform must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(structs != NULL, "structs must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(out_first_index != NULL, "out_first_index must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(handle->runtime == transform->runtime, "transform and handle must share a runtime");
+
+  error = forma_table_slots_append(handle, transform->type, count, &first);
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  *out_first_index = first;
+  table            = forma_storage_table_find(handle, transform->type);
+
+  for (i = 0U; i < count; i++) {
+    const byte *member = source + ((uint_large)i * transform->struct_size);
+    byte       *record;
+    uint32      segment;
+    uint32      local;
+
+    record = forma_storage_table_slot(table, first + i, &segment, &local);
+
+    for (j = 0U; j < transform->operations_count; j++) {
+      const FormaTransformOperation *operation = transform->operations + j;
+
+      if (operation->kind == FTOK_COPY) {
+        nexus_memory_bytes_copy(member + operation->member.offset, record + operation->record.offset, operation->size);
+      } else if (operation->kind == FTOK_NUMBER) {
+        forma_field_number_set(record, operation->record, forma_field_number_get(member, operation->member));
+      } else {
+        const char *text;
+
+        nexus_memory_bytes_copy(member + operation->member.offset, (void *)&text, NEXUS_SIZEOF(text));
+        error = forma_string_set(handle, (FormaText *)(void *)(record + operation->record.offset), text == NULL ? "" : text);
+        if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+          return error;
+        }
+      }
+    }
+  }
+
+  return NEXUS_PROGRAM_ERROR_SUCCESS();
+}
+
+NexusError *forma_transform_records_export(const FormaTransform *transform, const FormaHandle *handle, uint32 first_index, uint32 count,
+                                           void *out_structs) {
+  byte  *target = (byte *)out_structs;
+  uint32 i;
+  uint32 j;
+
+  NEXUS_PROGRAM_PRECONDITION(transform != NULL, "transform must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(out_structs != NULL, "out_structs must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(handle->runtime == transform->runtime, "transform and handle must share a runtime");
+
+  for (i = 0U; i < count; i++) {
+    byte       *member = target + ((uint_large)i * transform->struct_size);
+    const byte *record = (const byte *)forma_table_record_get(handle, transform->type, first_index + i);
+
+    if (record == NULL) {
+      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %u", first_index + i);
+    }
+
+    for (j = 0U; j < transform->operations_count; j++) {
+      const FormaTransformOperation *operation = transform->operations + j;
+
+      if (operation->kind == FTOK_COPY) {
+        nexus_memory_bytes_copy(record + operation->record.offset, member + operation->member.offset, operation->size);
+      } else if (operation->kind == FTOK_NUMBER) {
+        forma_field_number_set(member, operation->member, forma_field_number_get(record, operation->record));
+      } else {
+        const char *text = forma_string_get(handle, *(const FormaText *)(const void *)(record + operation->record.offset));
+
+        nexus_memory_bytes_copy((const void *)&text, member + operation->member.offset, NEXUS_SIZEOF(text));
+      }
+    }
+  }
+
+  return NEXUS_PROGRAM_ERROR_SUCCESS();
+}
