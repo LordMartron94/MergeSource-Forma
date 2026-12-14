@@ -449,7 +449,19 @@ typedef struct FormaToken {
   uint32         line;
 } FormaToken;
 
+/* A "#define" of one number or name, both borrowed from the source. */
+typedef struct FormaLexerDefine {
+  const char *name;
+  uint_large  name_length;
+  const char *value;
+  uint_large  value_length;
+
+  FormaTokenKind kind; /* of the value */
+} FormaLexerDefine;
+
 typedef struct FormaLexer {
+  NexusDataList *defines; /* FormaLexerDefine, in source order; NULL leaves every "#define" unread */
+
   const char *cursor;
   uint32      line;
   boolean     line_is_blank; /* a '#' here starts a preprocessor line */
@@ -462,8 +474,11 @@ typedef struct FormaLexer {
 /* Summary: starts reading NUL-terminated source. */
 extern void forma_lexer_initialize(FormaLexer *lexer, const char *source);
 
-/* Summary: consumes the next token. */
+/* Summary: consumes the next token, giving a defined name's value in its place. */
 extern FormaToken forma_lexer_next(FormaLexer *lexer);
+
+/* Summary: the definition of the name the token is, written before it, or NULL. */
+extern const FormaLexerDefine *forma_lexer_define_find(const NexusDataList *defines, FormaToken token);
 
 /* Summary: the next token without consuming it. */
 extern FormaToken forma_lexer_peek(const FormaLexer *lexer);
@@ -491,9 +506,19 @@ extern boolean forma_field_token_parse(const FormaRuntime *runtime, FormaTypeDef
 /* TABLE                                                                        */
 /* ---------------------------------------------------------------------------- */
 
+/* Summary: the address of a live record, not marked changed, or NULL. */
+extern byte *forma_table_record_find(const FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index);
+
 /* Summary: adds count records holding their defaults at consecutive new indices. */
 extern NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex count,
                                             FormaRecordIndex *out_first_index);
+
+/* ---------------------------------------------------------------------------- */
+/* LIST                                                                         */
+/* ---------------------------------------------------------------------------- */
+
+/* Summary: the elements of a list whose count fits its block, or NULL; not marked changed. */
+extern byte *forma_list_data_find(const FormaHandle *handle, uint32 element_size, FormaList list, uint64 *out_capacity);
 
 /* ---------------------------------------------------------------------------- */
 /* PARSER AND FORMAT                                                            */
@@ -501,9 +526,12 @@ extern NexusError *forma_table_slots_append(FormaHandle *handle, FormaTypeDefini
 
 /*
 Summary: registers declarations for as long as the next token starts one.
-Params: fallback  nullable; a runtime whose types a declaration may name without declaring
+Params:
+  fallback  nullable; a runtime whose types a declaration may name without declaring
+  out_type  out; nullable; the last struct defined, left as it was when there is none
 */
-extern NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRuntime *fallback, FormaLexer *lexer);
+extern NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRuntime *fallback, FormaLexer *lexer,
+                                                   FormaTypeDefinitionID *out_type);
 
 /* Summary: finds a type by the name source text uses, taking it from fallback when runtime lacks it. */
 extern NexusError *forma_parser_type_find(FormaRuntime *runtime, const FormaRuntime *fallback, const char *name, uint32 line,

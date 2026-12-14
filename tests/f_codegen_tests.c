@@ -100,7 +100,7 @@ static void f_test_matches_source(const char *file) {
     return;
   }
 
-  F_TEST_OK(forma_parser_declarations_register(test.runtime, source));
+  F_TEST_OK(forma_parser_declarations_register(test.runtime, source, NULL));
   nexus_memory_deallocate(source);
 
   nexus_memory_bytes_clear(&types, NEXUS_SIZEOF(types));

@@ -206,45 +206,12 @@ NexusError *forma_field_resolve(FormaRuntime *runtime, FormaTypeDefinitionID typ
     cursor++;
   }
 
-  out_field->offset             = offset;
-  out_field->type_definition_id = type;
+  out_field->offset = offset;
+  /* The setters know a boolean by this ID, so an alias of one must not hide it. */
+  out_field->type_definition_id = forma_runtime_type_get(runtime, type)->is_boolean ? FBTD_BOOLEAN : type;
   out_field->representation     = (uint16)forma_runtime_type_get(runtime, type)->representation;
 
   return NEXUS_PROGRAM_ERROR_SUCCESS();
-}
-
-real64 forma_field_number_get(const void *record, FormaField field) {
-  const byte *at = (const byte *)record + field.offset;
-
-  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
-
-  switch ((FormaRepresentation)field.representation) {
-  case FFR_UINT8:
-    return (real64)*at;
-  case FFR_UINT16:
-    return (real64) * (const uint16 *)(const void *)at;
-  case FFR_UINT32:
-    return (real64) * (const uint32 *)(const void *)at;
-  case FFR_REFERENCE:
-    return (real64) * (const FormaReference *)(const void *)at;
-  case FFR_UINT64:
-    return (real64) * (const uint64 *)(const void *)at;
-  case FFR_INT8:
-    return (real64) * (const int8 *)at;
-  case FFR_INT16:
-    return (real64) * (const int16 *)(const void *)at;
-  case FFR_INT32:
-  case FFR_ENUM:
-    return (real64) * (const int32 *)(const void *)at;
-  case FFR_INT64:
-    return (real64) * (const int64 *)(const void *)at;
-  case FFR_REAL32:
-    return (real64) * (const real32 *)(const void *)at;
-  case FFR_REAL64:
-    return *(const real64 *)(const void *)at;
-  default:
-    return 0.0;
-  }
 }
 
 static uint64 f_field_unsigned_clamp(real64 number, uint64 maximum) {
@@ -283,54 +250,338 @@ static int64 f_field_signed_clamp(real64 number, int64 minimum, int64 maximum) {
   return value > maximum ? maximum : value;
 }
 
-void forma_field_number_set(void *record, FormaField field, real64 number) {
-  byte *at = (byte *)record + field.offset;
+int64 forma_field_int_get(const void *record, FormaField field) {
+  const byte *at = (const byte *)record + field.offset;
+  uint64      value;
 
   NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
 
+  switch ((FormaRepresentation)field.representation) {
+  case FFR_UINT8:
+    return (int64)*at;
+  case FFR_UINT16:
+    return (int64) * (const uint16 *)(const void *)at;
+  case FFR_UINT32:
+    return (int64) * (const uint32 *)(const void *)at;
+  case FFR_REFERENCE:
+    value = *(const FormaReference *)(const void *)at;
+    break;
+  case FFR_UINT64:
+    value = *(const uint64 *)(const void *)at;
+    break;
+  case FFR_INT8:
+    return (int64) * (const int8 *)at;
+  case FFR_INT16:
+    return (int64) * (const int16 *)(const void *)at;
+  case FFR_INT32:
+  case FFR_ENUM:
+    return (int64) * (const int32 *)(const void *)at;
+  case FFR_INT64:
+    return *(const int64 *)(const void *)at;
+  case FFR_REAL32:
+    return f_field_signed_clamp((real64) * (const real32 *)(const void *)at, INT64_MIN_VAL, INT64_MAX_VAL);
+  case FFR_REAL64:
+    return f_field_signed_clamp(*(const real64 *)(const void *)at, INT64_MIN_VAL, INT64_MAX_VAL);
+  default:
+    return 0;
+  }
+
+  return value > (uint64)INT64_MAX_VAL ? INT64_MAX_VAL : (int64)value;
+}
+
+uint64 forma_field_uint_get(const void *record, FormaField field) {
+  const byte *at = (const byte *)record + field.offset;
+  int64       value;
+
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+
+  switch ((FormaRepresentation)field.representation) {
+  case FFR_UINT8:
+    return (uint64)*at;
+  case FFR_UINT16:
+    return (uint64) * (const uint16 *)(const void *)at;
+  case FFR_UINT32:
+    return (uint64) * (const uint32 *)(const void *)at;
+  case FFR_REFERENCE:
+    return (uint64) * (const FormaReference *)(const void *)at;
+  case FFR_UINT64:
+    return *(const uint64 *)(const void *)at;
+  case FFR_INT8:
+    value = (int64) * (const int8 *)at;
+    break;
+  case FFR_INT16:
+    value = *(const int16 *)(const void *)at;
+    break;
+  case FFR_INT32:
+  case FFR_ENUM:
+    value = *(const int32 *)(const void *)at;
+    break;
+  case FFR_INT64:
+    value = *(const int64 *)(const void *)at;
+    break;
+  case FFR_REAL32:
+    return f_field_unsigned_clamp((real64) * (const real32 *)(const void *)at, UINT64_MAX_VAL);
+  case FFR_REAL64:
+    return f_field_unsigned_clamp(*(const real64 *)(const void *)at, UINT64_MAX_VAL);
+  default:
+    return 0U;
+  }
+
+  return value < 0 ? 0U : (uint64)value;
+}
+
+real64 forma_field_real_get(const void *record, FormaField field) {
+  const byte *at = (const byte *)record + field.offset;
+
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+
+  switch ((FormaRepresentation)field.representation) {
+  case FFR_UINT8:
+    return (real64)*at;
+  case FFR_UINT16:
+    return (real64) * (const uint16 *)(const void *)at;
+  case FFR_UINT32:
+    return (real64) * (const uint32 *)(const void *)at;
+  case FFR_REFERENCE:
+    return (real64) * (const FormaReference *)(const void *)at;
+  case FFR_UINT64:
+    return (real64) * (const uint64 *)(const void *)at;
+  case FFR_INT8:
+    return (real64) * (const int8 *)at;
+  case FFR_INT16:
+    return (real64) * (const int16 *)(const void *)at;
+  case FFR_INT32:
+  case FFR_ENUM:
+    return (real64) * (const int32 *)(const void *)at;
+  case FFR_INT64:
+    return (real64) * (const int64 *)(const void *)at;
+  case FFR_REAL32:
+    return (real64) * (const real32 *)(const void *)at;
+  case FFR_REAL64:
+    return *(const real64 *)(const void *)at;
+  default:
+    return 0.0;
+  }
+}
+
+/* Stores an integer, given as sign and magnitude, into any numeric field, saturating at its limits. */
+static void f_field_integer_store(byte *at, FormaField field, boolean negative, uint64 magnitude) {
+  uint64 maximum          = 0U;
+  uint64 negative_maximum = 0U; /* the largest magnitude below zero */
+  uint32 size             = 0U;
+  uint64 value;
+
   if (field.type_definition_id == FBTD_BOOLEAN) {
-    *at = (byte)(number != 0.0);
+    *at = (byte)(magnitude != 0U);
 
     return;
   }
 
   switch ((FormaRepresentation)field.representation) {
   case FFR_UINT8:
-    *at = (byte)f_field_unsigned_clamp(number, UINT8_MAX_VAL);
+    size    = 1U;
+    maximum = UINT8_MAX_VAL;
     break;
   case FFR_UINT16:
-    *(uint16 *)(void *)at = (uint16)f_field_unsigned_clamp(number, UINT16_MAX_VAL);
+    size    = 2U;
+    maximum = UINT16_MAX_VAL;
     break;
   case FFR_UINT32:
-    *(uint32 *)(void *)at = (uint32)f_field_unsigned_clamp(number, UINT32_MAX_VAL);
+    size    = 4U;
+    maximum = UINT32_MAX_VAL;
     break;
   case FFR_REFERENCE:
-    *(FormaReference *)(void *)at =
-        (FormaReference)f_field_unsigned_clamp(number, NEXUS_SIZEOF(FormaReference) == 8U ? UINT64_MAX_VAL : UINT32_MAX_VAL);
+    size    = NEXUS_SIZEOF(FormaReference);
+    maximum = NEXUS_SIZEOF(FormaReference) == 8U ? UINT64_MAX_VAL : UINT32_MAX_VAL;
     break;
   case FFR_UINT64:
-    *(uint64 *)(void *)at = f_field_unsigned_clamp(number, UINT64_MAX_VAL);
+    size    = 8U;
+    maximum = UINT64_MAX_VAL;
     break;
   case FFR_INT8:
-    *(int8 *)at = (int8)f_field_signed_clamp(number, INT8_MIN_VAL, INT8_MAX_VAL);
+    size             = 1U;
+    maximum          = INT8_MAX_VAL;
+    negative_maximum = (uint64)INT8_MAX_VAL + 1U;
     break;
   case FFR_INT16:
-    *(int16 *)(void *)at = (int16)f_field_signed_clamp(number, INT16_MIN_VAL, INT16_MAX_VAL);
+    size             = 2U;
+    maximum          = INT16_MAX_VAL;
+    negative_maximum = (uint64)INT16_MAX_VAL + 1U;
     break;
   case FFR_INT32:
   case FFR_ENUM:
-    *(int32 *)(void *)at = (int32)f_field_signed_clamp(number, INT32_MIN_VAL, INT32_MAX_VAL);
+    size             = 4U;
+    maximum          = INT32_MAX_VAL;
+    negative_maximum = (uint64)INT32_MAX_VAL + 1U;
     break;
   case FFR_INT64:
-    *(int64 *)(void *)at = f_field_signed_clamp(number, INT64_MIN_VAL, INT64_MAX_VAL);
+    size             = 8U;
+    maximum          = INT64_MAX_VAL;
+    negative_maximum = (uint64)INT64_MAX_VAL + 1U;
     break;
   case FFR_REAL32:
-    *(real32 *)(void *)at = (real32)number;
-    break;
+    *(real32 *)(void *)at = negative ? -(real32)magnitude : (real32)magnitude;
+
+    return;
   case FFR_REAL64:
-    *(real64 *)(void *)at = number;
-    break;
+    *(real64 *)(void *)at = negative ? -(real64)magnitude : (real64)magnitude;
+
+    return;
   default:
     NEXUS_PROGRAM_PRECONDITION(FALSE, "field is not a number");
+
+    return;
   }
+
+  if (negative) {
+    magnitude = magnitude > negative_maximum ? negative_maximum : magnitude;
+  } else {
+    magnitude = magnitude > maximum ? maximum : magnitude;
+  }
+
+  value = negative ? 0U - magnitude : magnitude;
+
+  if (size == 1U) {
+    *at = (byte)value;
+  } else if (size == 2U) {
+    *(uint16 *)(void *)at = (uint16)value;
+  } else if (size == 4U) {
+    *(uint32 *)(void *)at = (uint32)value;
+  } else {
+    *(uint64 *)(void *)at = value;
+  }
+}
+
+void forma_field_int_set(void *record, FormaField field, int64 value) {
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+
+  f_field_integer_store((byte *)record + field.offset, field, (boolean)(value < 0), value < 0 ? 0U - (uint64)value : (uint64)value);
+}
+
+void forma_field_uint_set(void *record, FormaField field, uint64 value) {
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+
+  f_field_integer_store((byte *)record + field.offset, field, FALSE, value);
+}
+
+void forma_field_real_set(void *record, FormaField field, real64 value) {
+  byte *at = (byte *)record + field.offset;
+
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+
+  if (field.type_definition_id == FBTD_BOOLEAN) {
+    *at = (byte)(value != 0.0);
+  } else if (field.representation == FFR_REAL32) {
+    *(real32 *)(void *)at = (real32)value;
+  } else if (field.representation == FFR_REAL64) {
+    *(real64 *)(void *)at = value;
+  } else if (value > 0.0) {
+    f_field_integer_store(at, field, FALSE, f_field_unsigned_clamp(value, UINT64_MAX_VAL));
+  } else {
+    /* NaN lands here and is stored as zero. */
+    int64 integer = f_field_signed_clamp(value, INT64_MIN_VAL, INT64_MAX_VAL);
+
+    f_field_integer_store(at, field, (boolean)(integer < 0), integer < 0 ? 0U - (uint64)integer : (uint64)integer);
+  }
+}
+
+/* ---------------------------------------------------------------------------- */
+/* TEXT, LIST AND UNION FIELDS                                                   */
+/* ---------------------------------------------------------------------------- */
+
+const char *forma_field_text_get(const FormaHandle *handle, const void *record, FormaField field) {
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_TEXT, "field is not text");
+
+  return forma_string_get(handle, *(const FormaText *)forma_field_pointer_get(record, field));
+}
+
+NexusError *forma_field_text_set(FormaHandle *handle, void *record, FormaField field, const char *text) {
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_TEXT, "field is not text");
+
+  return forma_string_set(handle, (FormaText *)forma_field_pointer_edit(record, field), text);
+}
+
+const void *forma_field_list_get(const FormaHandle *handle, const void *record, FormaField field, uint32 *out_count) {
+  const void *elements;
+  FormaList   list;
+
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_LIST, "field is not a list");
+
+  list     = *(const FormaList *)forma_field_pointer_get(record, field);
+  elements = forma_list_get(handle, field.type_definition_id, list);
+
+  if (out_count != NULL) {
+    *out_count = elements == NULL ? 0U : list.count;
+  }
+
+  return elements;
+}
+
+void *forma_field_list_edit(FormaHandle *handle, void *record, FormaField field, uint32 *out_count) {
+  void     *elements;
+  FormaList list;
+
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_LIST, "field is not a list");
+
+  list     = *(const FormaList *)forma_field_pointer_get(record, field);
+  elements = forma_list_edit(handle, field.type_definition_id, list);
+
+  if (out_count != NULL) {
+    *out_count = elements == NULL ? 0U : list.count;
+  }
+
+  return elements;
+}
+
+NexusError *forma_field_list_resize(FormaHandle *handle, void *record, FormaField field, uint32 count) {
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_LIST, "field is not a list");
+
+  return forma_list_resize(handle, field.type_definition_id, (FormaList *)forma_field_pointer_edit(record, field), count);
+}
+
+NexusError *forma_field_list_append(FormaHandle *handle, void *record, FormaField field, void **out_element) {
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_LIST, "field is not a list");
+
+  return forma_list_append(handle, field.type_definition_id, (FormaList *)forma_field_pointer_edit(record, field), out_element);
+}
+
+const void *forma_field_union_get(const FormaHandle *handle, const void *record, FormaField field, uint32 *out_variant) {
+  const FormaRuntimeTypeDefinition *definition;
+  const byte                       *value;
+
+  NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(out_variant != NULL, "out_variant must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_UNION, "field is not a union");
+
+  definition = forma_runtime_type_get(handle->runtime, forma_runtime_type_get(handle->runtime, field.type_definition_id)->base);
+  value      = (const byte *)forma_field_pointer_get(record, field);
+
+  *out_variant = *(const uint32 *)(const void *)value;
+
+  return *out_variant < definition->info.t_struct.ordered_fields_count ? value + definition->info.t_struct.offsets[0] : NULL;
+}
+
+NexusError *forma_field_union_select(FormaHandle *handle, void *record, FormaField field, uint32 variant, void **out_value) {
+  const FormaRuntimeTypeDefinition *definition;
+  byte                             *value;
+  NexusError                       *error;
+
+  NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(record != NULL, "record must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(out_value != NULL, "out_value must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(field.representation == FFR_UNION, "field is not a union");
+
+  definition = forma_runtime_type_get(handle->runtime, forma_runtime_type_get(handle->runtime, field.type_definition_id)->base);
+  value      = (byte *)forma_field_pointer_edit(record, field);
+  error      = forma_union_select(handle, field.type_definition_id, value, variant);
+  *out_value = error->code == GLOBAL_NEXUS_ERROR_SUCCESS ? value + definition->info.t_struct.offsets[0] : NULL;
+
+  return error;
 }

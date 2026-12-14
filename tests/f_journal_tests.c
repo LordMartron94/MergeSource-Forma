@@ -75,10 +75,10 @@ static uint32 f_test_state_get(FormaRuntime *runtime, const char *file, const Fo
   }
 
   F_TEST_REQUIRE(forma_table_record_count_get(handle, row) == F_TEST_RECORDS);
-  state = (uint32)forma_field_number_get(forma_table_record_get(handle, row, 0U), field);
+  state = (uint32)forma_field_real_get(forma_table_record_get(handle, row, 0U), field);
 
   for (i = 1U; i < F_TEST_RECORDS; i++) {
-    F_TEST_REQUIRE((uint32)forma_field_number_get(forma_table_record_get(handle, row, i), field) == state);
+    F_TEST_REQUIRE((uint32)forma_field_real_get(forma_table_record_get(handle, row, i), field) == state);
   }
 
   forma_handle_destroy(handle);
@@ -102,10 +102,10 @@ int main(void) {
   uint_large            before_size;
   uint_large            after_size;
   uint_large            journal_size;
-  FormaRecordIndex index;
+  FormaRecordIndex      index;
   uint32                i;
 
-  F_TEST_OK(forma_parser_declarations_register(test.runtime, "struct Row { uint32_t state; uint32_t fill[15]; };"));
+  F_TEST_OK(forma_parser_declarations_register(test.runtime, "struct Row { uint32_t state; uint32_t fill[15]; };", NULL));
   row   = f_test_type(test.runtime, "Row");
   field = f_test_field(test.runtime, row, "state");
 
@@ -116,7 +116,7 @@ int main(void) {
   handle = forma_handle_create(test.runtime);
   for (i = 0U; i < F_TEST_RECORDS; i++) {
     F_TEST_OK(forma_table_record_append(handle, row, &index));
-    forma_field_number_set(forma_table_record_edit(handle, row, index), field, 1.0);
+    forma_field_real_set(forma_table_record_edit(handle, row, index), field, 1.0);
   }
 
   F_TEST_OK(forma_handle_save_as(handle, file));
@@ -125,7 +125,7 @@ int main(void) {
 
   F_TEST_OK(forma_handle_open(test.runtime, file, &write, &handle));
   for (i = 0U; i < F_TEST_RECORDS; i++) {
-    forma_field_number_set(forma_table_record_edit(handle, row, i), field, 2.0);
+    forma_field_real_set(forma_table_record_edit(handle, row, i), field, 2.0);
   }
 
   F_TEST_OK(forma_handle_commit(handle));

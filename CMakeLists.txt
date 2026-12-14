@@ -38,7 +38,7 @@ if(FORMA_MARSHAL_DIRECTORY)
 endif()
 
 if(BUILD_TESTING)
-    foreach(forma_test handle evolution journal format parser fuzz)
+    foreach(forma_test handle evolution journal format parser record fuzz)
         set(forma_test_target "forma_${forma_test}_tests")
         add_executable(${forma_test_target} "tests/f_${forma_test}_tests.c")
         target_link_libraries(${forma_test_target} PRIVATE MergeSource::Options Forma::Forma)
@@ -57,7 +57,7 @@ if(BUILD_TESTING)
         PRIVATE MergeSource::Options
         PUBLIC Nexus::Nexus Echo::Echo
     )
-    foreach(forma_test swap handle evolution format fuzz)
+    foreach(forma_test swap handle evolution format record fuzz)
         set(forma_test_target "forma_swapped_${forma_test}_tests")
         add_executable(${forma_test_target} "tests/f_${forma_test}_tests.c")
         target_link_libraries(${forma_test_target} PRIVATE MergeSource::Options forma_swapped)
@@ -77,7 +77,7 @@ if(BUILD_TESTING)
         PRIVATE MergeSource::Options
         PUBLIC Nexus::Nexus Echo::Echo
     )
-    foreach(forma_test handle evolution journal format parser fuzz)
+    foreach(forma_test handle evolution journal format parser record fuzz)
         set(forma_test_target "forma_wide_${forma_test}_tests")
         add_executable(${forma_test_target} "tests/f_${forma_test}_tests.c")
         target_link_libraries(${forma_test_target} PRIVATE MergeSource::Options forma_wide)

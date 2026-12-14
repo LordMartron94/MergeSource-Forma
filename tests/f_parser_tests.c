@@ -98,8 +98,8 @@ static void f_test_layout(void) {
   FormaTypeDefinitionID layout;
   uint32                i;
 
-  F_TEST_OK(forma_parser_declarations_register(test.runtime, parts));
-  F_TEST_OK(forma_parser_declarations_register(test.runtime, whole));
+  F_TEST_OK(forma_parser_declarations_register(test.runtime, parts, NULL));
+  F_TEST_OK(forma_parser_declarations_register(test.runtime, whole, NULL));
   layout = f_test_type(test.runtime, "Layout");
 
   for (i = 0U; i < NEXUS_SIZEOF(members) / NEXUS_SIZEOF(members[0]); i++) {
@@ -155,13 +155,14 @@ static void f_test_accepted(FormaRuntime *runtime) {
   char                     text[2048];
   FormaTypeDefinitionID    type;
 
-  F_TEST_OK(forma_parser_declarations_register(runtime, "typedef struct Node { int32_t x; } Unused;\n"));
+  F_TEST_OK(forma_parser_declarations_register(runtime, "typedef struct Node { int32_t x; } Unused;\n", NULL));
   F_TEST_REQUIRE(forma_runtime_type_definition_id_find(runtime, "Unused", &type));
   (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "%s%s", source, rest);
 
   {
     FTestRuntime other = f_test_runtime_create();
-    F_TEST_OK(forma_parser_declarations_register(other.runtime, text));
+
+    F_TEST_OK(forma_parser_declarations_register(other.runtime, text, NULL));
     F_TEST_REQUIRE(f_test_offset(other.runtime, "Node", "a") == 0U);
     F_TEST_REQUIRE(f_test_offset(other.runtime, "Node", "b") == 4U);
     F_TEST_REQUIRE(f_test_offset(other.runtime, "Node", "c") == 12U);
@@ -203,7 +204,7 @@ static void f_test_rejected(void) {
 
   for (i = 0U; i < NEXUS_SIZEOF(sources) / NEXUS_SIZEOF(sources[0]); i++) {
     FTestRuntime test  = f_test_runtime_create();
-    NexusError  *error = forma_parser_declarations_register(test.runtime, sources[i]);
+    NexusError  *error = forma_parser_declarations_register(test.runtime, sources[i], NULL);
 
     if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
       (void)nexus_stdio_stderr_write_formatted("accepted: %s\n", sources[i]);

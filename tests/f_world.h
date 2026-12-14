@@ -49,7 +49,7 @@ static NEXUS_MAYBE_UNUSED FTestWorld f_test_world_register_source(FormaRuntime *
   FTestWorld          world;
 
   nexus_memory_bytes_clear(&world, NEXUS_SIZEOF(world));
-  F_TEST_OK(forma_parser_declarations_register(runtime, source));
+  F_TEST_OK(forma_parser_declarations_register(runtime, source, NULL));
 
   world.agent   = f_test_type(runtime, "Agent");
   world.item    = f_test_type(runtime, "Item");
@@ -86,8 +86,8 @@ static NEXUS_MAYBE_UNUSED FTestWorld f_test_world_register(FormaRuntime *runtime
   return f_test_world_register_source(runtime, f_test_world_source);
 }
 
-#define F_TEST_TEXT(record, field) ((FormaText *)forma_field_pointer_get((record), (field)))
-#define F_TEST_LIST(record, field) ((FormaList *)forma_field_pointer_get((record), (field)))
+#define F_TEST_TEXT(record, field) ((FormaText *)forma_field_pointer_edit((record), (field)))
+#define F_TEST_LIST(record, field) ((FormaList *)forma_field_pointer_edit((record), (field)))
 
 /* Fills a document with count agents, each with items, rows and a payload that depend on its index. */
 static NEXUS_MAYBE_UNUSED void f_test_world_fill(FormaHandle *handle, const FTestWorld *world, uint32 count) {
@@ -104,9 +104,9 @@ static NEXUS_MAYBE_UNUSED void f_test_world_fill(FormaHandle *handle, const FTes
     agent = (byte *)forma_table_record_edit(handle, world->agent, index);
     F_TEST_REQUIRE(agent != NULL);
 
-    forma_field_number_set(agent, world->id, (real64)index);
-    forma_field_number_set(agent, world->mood, i % 2U == 0U ? 0.0 : 4.0);
-    forma_field_number_set(agent, world->friend_of, (real64)forma_reference_make(i == 0U ? 0U : index - 1U));
+    forma_field_real_set(agent, world->id, (real64)index);
+    forma_field_real_set(agent, world->mood, i % 2U == 0U ? 0.0 : 4.0);
+    forma_field_real_set(agent, world->friend_of, (real64)forma_reference_make(i == 0U ? 0U : index - 1U));
     (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "agent %u", index);
     F_TEST_OK(forma_string_set(handle, F_TEST_TEXT(agent, world->name), text));
 
@@ -114,7 +114,7 @@ static NEXUS_MAYBE_UNUSED void f_test_world_fill(FormaHandle *handle, const FTes
       F_TEST_OK(forma_list_append(handle, world->items_list, F_TEST_LIST(agent, world->items), &element));
       (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "item %u of %u", j, index);
       F_TEST_OK(forma_string_set(handle, F_TEST_TEXT(element, world->item_name), text));
-      forma_field_number_set(element, world->item_weight, (real64)(index + j));
+      forma_field_real_set(element, world->item_weight, (real64)(index + j));
     }
 
     for (j = 0U; j < i % 3U; j++) {
@@ -130,10 +130,10 @@ static NEXUS_MAYBE_UNUSED void f_test_world_fill(FormaHandle *handle, const FTes
       }
     }
 
-    F_TEST_OK(forma_union_select(handle, world->payload, forma_field_pointer_get(agent, world->payload_field), i % 3U));
+    F_TEST_OK(forma_union_select(handle, world->payload, forma_field_pointer_edit(agent, world->payload_field), i % 3U));
 
     {
-      byte *payload = (byte *)forma_field_pointer_get(agent, world->payload_field) + world->payload_offset;
+      byte *payload = (byte *)forma_field_pointer_edit(agent, world->payload_field) + world->payload_offset;
 
       if (i % 3U == 0U) {
         *(int64 *)(void *)payload = -(int64)index;
@@ -161,11 +161,11 @@ static NEXUS_MAYBE_UNUSED void f_test_world_check(const FormaHandle *handle, con
     return;
   }
 
-  F_TEST_REQUIRE(forma_field_number_get(agent, world->id) == (real64)i);
-  F_TEST_REQUIRE(forma_field_number_get(agent, world->mood) == (i % 2U == 0U ? 0.0 : 4.0));
-  F_TEST_REQUIRE(forma_field_number_get(agent, world->awake) == 1.0);
+  F_TEST_REQUIRE(forma_field_real_get(agent, world->id) == (real64)i);
+  F_TEST_REQUIRE(forma_field_real_get(agent, world->mood) == (i % 2U == 0U ? 0.0 : 4.0));
+  F_TEST_REQUIRE(forma_field_real_get(agent, world->awake) == 1.0);
   F_TEST_REQUIRE(((const real64 *)(const void *)(agent + world->position.offset))[1] == 2.5);
-  F_TEST_REQUIRE(forma_field_number_get(agent, world->friend_of) == (real64)forma_reference_make(i == 0U ? 0U : i - 1U));
+  F_TEST_REQUIRE(forma_field_real_get(agent, world->friend_of) == (real64)forma_reference_make(i == 0U ? 0U : i - 1U));
   (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "agent %u", i);
   F_TEST_REQUIRE(nexus_strings_string_equals(forma_string_get(handle, *(const FormaText *)(const void *)(agent + world->name.offset)), text));
 
@@ -178,7 +178,7 @@ static NEXUS_MAYBE_UNUSED void f_test_world_check(const FormaHandle *handle, con
 
     (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "item %u of %u", j, i);
     F_TEST_REQUIRE(nexus_strings_string_equals(forma_string_get(handle, *(const FormaText *)(const void *)(item + world->item_name.offset)), text));
-    F_TEST_REQUIRE(forma_field_number_get(item, world->item_weight) == (real64)(i + j));
+    F_TEST_REQUIRE(forma_field_real_get(item, world->item_weight) == (real64)(i + j));
   }
 
   list  = *(const FormaList *)(const void *)(agent + world->rows.offset);

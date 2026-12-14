@@ -54,7 +54,7 @@ static FTestSchema f_test_schema_create(const char *source) {
   FTestSchema schema;
 
   schema.test = f_test_runtime_create();
-  F_TEST_OK(forma_parser_declarations_register(schema.test.runtime, source));
+  F_TEST_OK(forma_parser_declarations_register(schema.test.runtime, source, NULL));
   schema.thing = f_test_type(schema.test.runtime, "Thing");
   schema.part  = f_test_type(schema.test.runtime, "Part");
 
@@ -66,7 +66,7 @@ static real64 f_test_number(const FormaHandle *handle, const FTestSchema *schema
 
   F_TEST_REQUIRE(record != NULL);
 
-  return record == NULL ? -1.0 : forma_field_number_get(record, f_test_field(schema->test.runtime, schema->thing, path));
+  return record == NULL ? -1.0 : forma_field_real_get(record, f_test_field(schema->test.runtime, schema->thing, path));
 }
 
 static const char *f_test_text(const FormaHandle *handle, const FTestSchema *schema, uint32 index, const char *path) {
@@ -97,7 +97,7 @@ static void f_test_parts_check(const FormaHandle *handle, const FTestSchema *sch
   for (i = 0U; i < list.count && parts != NULL; i++) {
     const byte *part = parts + ((uint_large)i * definition.size);
 
-    F_TEST_REQUIRE(forma_field_number_get(part, f_test_field(schema->test.runtime, schema->part, "size")) == (real64)(i + 1U));
+    F_TEST_REQUIRE(forma_field_real_get(part, f_test_field(schema->test.runtime, schema->part, "size")) == (real64)(i + 1U));
   }
 }
 
@@ -119,11 +119,11 @@ static void f_test_runs(void) {
   NexusPath             copy_path;
   const char           *file  = f_test_path("runs.forma", &path);
   const char           *copy  = f_test_path("runs_copy.forma", &copy_path);
-  FormaRecordIndex index = 0U;
+  FormaRecordIndex      index = 0U;
   uint32                i;
   uint32                shape;
 
-  F_TEST_OK(forma_parser_declarations_register(first.runtime, before));
+  F_TEST_OK(forma_parser_declarations_register(first.runtime, before, NULL));
   type   = f_test_type(first.runtime, "Plain");
   handle = forma_handle_create(first.runtime);
 
@@ -132,11 +132,11 @@ static void f_test_runs(void) {
 
     F_TEST_OK(forma_table_record_append(handle, type, &index));
     record = (byte *)forma_table_record_edit(handle, type, index);
-    forma_field_number_set(record, f_test_field(first.runtime, type, "a"), (real64)i);
-    forma_field_number_set(record, f_test_field(first.runtime, type, "b"), (real64)i + 0.5);
-    forma_field_number_set(record, f_test_field(first.runtime, type, "c"), (real64)i + 0.25);
-    forma_field_number_set(record, f_test_field(first.runtime, type, "d"), (real64)(i % 200U));
-    forma_field_number_set(record, f_test_field(first.runtime, type, "e"), (real64)i * 3.0);
+    forma_field_real_set(record, f_test_field(first.runtime, type, "a"), (real64)i);
+    forma_field_real_set(record, f_test_field(first.runtime, type, "b"), (real64)i + 0.5);
+    forma_field_real_set(record, f_test_field(first.runtime, type, "c"), (real64)i + 0.25);
+    forma_field_real_set(record, f_test_field(first.runtime, type, "d"), (real64)(i % 200U));
+    forma_field_real_set(record, f_test_field(first.runtime, type, "e"), (real64)i * 3.0);
     ((uint16 *)(void *)(record + f_test_field(first.runtime, type, "f").offset))[2] = (uint16)i;
   }
 
@@ -161,7 +161,7 @@ static void f_test_runs(void) {
     FTestRuntime later = f_test_runtime_create();
     boolean      has_c = (boolean)(shape != 1U);
 
-    F_TEST_OK(forma_parser_declarations_register(later.runtime, after[shape]));
+    F_TEST_OK(forma_parser_declarations_register(later.runtime, after[shape], NULL));
     type = f_test_type(later.runtime, "Plain");
     F_TEST_OK(forma_handle_open(later.runtime, copy, NULL, &handle));
     F_TEST_REQUIRE(forma_table_slot_count_get(handle, type) == 1000U);
@@ -175,13 +175,13 @@ static void f_test_runs(void) {
         continue;
       }
 
-      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "a")) == (real64)i);
-      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "b")) == (real64)i + 0.5);
-      F_TEST_REQUIRE(!has_c || forma_field_number_get(record, f_test_field(later.runtime, type, "c")) == (real64)i + 0.25);
-      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "d")) == (real64)(i % 200U));
-      F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(later.runtime, type, "e")) == (real64)i * 3.0);
+      F_TEST_REQUIRE(forma_field_real_get(record, f_test_field(later.runtime, type, "a")) == (real64)i);
+      F_TEST_REQUIRE(forma_field_real_get(record, f_test_field(later.runtime, type, "b")) == (real64)i + 0.5);
+      F_TEST_REQUIRE(!has_c || forma_field_real_get(record, f_test_field(later.runtime, type, "c")) == (real64)i + 0.25);
+      F_TEST_REQUIRE(forma_field_real_get(record, f_test_field(later.runtime, type, "d")) == (real64)(i % 200U));
+      F_TEST_REQUIRE(forma_field_real_get(record, f_test_field(later.runtime, type, "e")) == (real64)i * 3.0);
       F_TEST_REQUIRE(((const uint16 *)(const void *)(record + f_test_field(later.runtime, type, "f").offset))[2] == (uint16)i);
-      F_TEST_REQUIRE(shape != 0U || forma_field_number_get(record, f_test_field(later.runtime, type, "extra")) == 5.0);
+      F_TEST_REQUIRE(shape != 0U || forma_field_real_get(record, f_test_field(later.runtime, type, "extra")) == 5.0);
     }
 
     /* Known once the table has been converted, which its first record did. */
@@ -220,7 +220,7 @@ static void f_test_log_check(const FormaHandle *handle, const FTestRuntime *test
     }
 
     (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "item %u", i);
-    F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(test->runtime, item, "id")) == (real64)(100U + i));
+    F_TEST_REQUIRE(forma_field_real_get(record, f_test_field(test->runtime, item, "id")) == (real64)(100U + i));
     F_TEST_REQUIRE(nexus_strings_string_equals(forma_string_get(handle, *(const FormaText *)(const void *)(record + name.offset)), text));
   }
 
@@ -241,12 +241,12 @@ static void f_test_log_check(const FormaHandle *handle, const FTestRuntime *test
     F_TEST_OK(forma_runtime_type_definition_get(test->runtime, item, &definition));
     elements = (const byte *)forma_list_get(handle, held.type_definition_id, list);
 
-    F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(test->runtime, log, "code")) == (real64)(10U + i));
-    F_TEST_REQUIRE(forma_field_number_get(record, f_test_field(test->runtime, log, "first")) == (real64)forma_reference_make(i));
+    F_TEST_REQUIRE(forma_field_real_get(record, f_test_field(test->runtime, log, "code")) == (real64)(10U + i));
+    F_TEST_REQUIRE(forma_field_real_get(record, f_test_field(test->runtime, log, "first")) == (real64)forma_reference_make(i));
     F_TEST_REQUIRE(list.count == i + 1U && elements != NULL);
 
     if (elements != NULL) {
-      F_TEST_REQUIRE(forma_field_number_get(elements + ((uint_large)i * definition.size), f_test_field(test->runtime, item, "id")) == (real64)i);
+      F_TEST_REQUIRE(forma_field_real_get(elements + ((uint_large)i * definition.size), f_test_field(test->runtime, item, "id")) == (real64)i);
     }
   }
 }
@@ -272,8 +272,8 @@ static void f_test_partly_converted(void) {
   uint32                i;
   uint32                j;
 
-  F_TEST_OK(forma_parser_declarations_register(first.runtime, f_test_log_first));
-  F_TEST_OK(forma_parser_declarations_register(later.runtime, f_test_log_later));
+  F_TEST_OK(forma_parser_declarations_register(first.runtime, f_test_log_first, NULL));
+  F_TEST_OK(forma_parser_declarations_register(later.runtime, f_test_log_later, NULL));
   item = f_test_type(first.runtime, "Item");
   log  = f_test_type(first.runtime, "Log");
 
@@ -285,7 +285,7 @@ static void f_test_partly_converted(void) {
 
     F_TEST_OK(forma_table_record_append(handle, item, &index));
     record = (byte *)forma_table_record_edit(handle, item, index);
-    forma_field_number_set(record, f_test_field(first.runtime, item, "id"), (real64)(100U + i));
+    forma_field_real_set(record, f_test_field(first.runtime, item, "id"), (real64)(100U + i));
     (void)nexus_strings_string_format_with_truncation(text, NEXUS_SIZEOF(text), "item %u", i);
     field = f_test_field(first.runtime, item, "name");
     F_TEST_OK(forma_string_set(handle, (FormaText *)(void *)(record + field.offset), text));
@@ -297,13 +297,13 @@ static void f_test_partly_converted(void) {
 
     F_TEST_OK(forma_table_record_append(handle, log, &index));
     record = (byte *)forma_table_record_edit(handle, log, index);
-    forma_field_number_set(record, f_test_field(first.runtime, log, "code"), (real64)(10U + i));
-    forma_field_number_set(record, f_test_field(first.runtime, log, "first"), (real64)forma_reference_make(i));
+    forma_field_real_set(record, f_test_field(first.runtime, log, "code"), (real64)(10U + i));
+    forma_field_real_set(record, f_test_field(first.runtime, log, "first"), (real64)forma_reference_make(i));
     field = f_test_field(first.runtime, log, "items");
 
     for (j = 0U; j <= i; j++) {
       F_TEST_OK(forma_list_append(handle, field.type_definition_id, (FormaList *)(void *)(record + field.offset), &element));
-      forma_field_number_set(element, f_test_field(first.runtime, item, "id"), (real64)j);
+      forma_field_real_set(element, f_test_field(first.runtime, item, "id"), (real64)j);
     }
   }
 
@@ -358,7 +358,7 @@ static void f_test_partly_converted(void) {
     item = f_test_type(later.runtime, "Item");
     F_TEST_REQUIRE(forma_handle_root_get(handle, &root, &index) && root == item && index == 2U);
     f_test_log_check(handle, &later, TRUE);
-    F_TEST_REQUIRE(forma_field_number_get(forma_table_record_get(handle, item, 0U), f_test_field(later.runtime, item, "flags")) == 3.0);
+    F_TEST_REQUIRE(forma_field_real_get(forma_table_record_get(handle, item, 0U), f_test_field(later.runtime, item, "flags")) == 3.0);
     F_TEST_OK(forma_handle_commit(handle));
     forma_handle_destroy(handle);
   }
@@ -384,7 +384,7 @@ int main(void) {
   NexusPath           path;
   const char         *file = f_test_path("evolution.forma", &path);
   FormaHandle        *handle;
-  FormaRecordIndex index;
+  FormaRecordIndex    index;
   uint32              i;
 
   handle = forma_handle_create(before.test.runtime);
@@ -396,11 +396,11 @@ int main(void) {
 
     F_TEST_OK(forma_table_record_append(handle, before.thing, &index));
     record = (byte *)forma_table_record_edit(handle, before.thing, index);
-    forma_field_number_set(record, f_test_field(before.test.runtime, before.thing, "count"), (real64)(1000 + (int)i));
-    forma_field_number_set(record, f_test_field(before.test.runtime, before.thing, "ratio"), 0.25);
-    forma_field_number_set(record, f_test_field(before.test.runtime, before.thing, "kind"), i == 3U ? 2.0 : 1.0);
-    forma_field_number_set(record, f_test_field(before.test.runtime, before.thing, "dropped"), 33.0);
-    forma_field_number_set(record, f_test_field(before.test.runtime, before.thing, "next"), (real64)forma_reference_make((i + 1U) % 4U));
+    forma_field_real_set(record, f_test_field(before.test.runtime, before.thing, "count"), (real64)(1000 + (int)i));
+    forma_field_real_set(record, f_test_field(before.test.runtime, before.thing, "ratio"), 0.25);
+    forma_field_real_set(record, f_test_field(before.test.runtime, before.thing, "kind"), i == 3U ? 2.0 : 1.0);
+    forma_field_real_set(record, f_test_field(before.test.runtime, before.thing, "dropped"), 33.0);
+    forma_field_real_set(record, f_test_field(before.test.runtime, before.thing, "next"), (real64)forma_reference_make((i + 1U) % 4U));
     ((uint16 *)(void *)(record + f_test_field(before.test.runtime, before.thing, "codes").offset))[3] = 4U;
     field = f_test_field(before.test.runtime, before.thing, "title");
     F_TEST_OK(forma_string_set(handle, (FormaText *)(void *)(record + field.offset), "a title"));
@@ -410,8 +410,8 @@ int main(void) {
       void *part;
 
       F_TEST_OK(forma_list_append(handle, field.type_definition_id, (FormaList *)(void *)(record + field.offset), &part));
-      forma_field_number_set(part, f_test_field(before.test.runtime, before.part, "size"), (real64)(j + 1U));
-      F_TEST_OK(forma_string_set(handle, (FormaText *)forma_field_pointer_get(part, f_test_field(before.test.runtime, before.part, "label")), "p"));
+      forma_field_real_set(part, f_test_field(before.test.runtime, before.part, "size"), (real64)(j + 1U));
+      F_TEST_OK(forma_string_set(handle, (FormaText *)forma_field_pointer_edit(part, f_test_field(before.test.runtime, before.part, "label")), "p"));
     }
   }
 

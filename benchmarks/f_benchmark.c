@@ -248,7 +248,7 @@ static void f_benchmark_forma(EchoRuntime *echo, const Particle *source, const u
   uint32                index = 0U;
   uint32                i;
 
-  f_benchmark_check(forma_parser_declarations_register(runtime, f_benchmark_type));
+  f_benchmark_check(forma_parser_declarations_register(runtime, f_benchmark_type, NULL));
   NEXUS_PROGRAM_ASSERT_ALWAYS(forma_runtime_type_definition_id_find(runtime, "Particle", &type), "Particle is registered");
 
   F_BENCHMARK_TIME("build from structs", "Forma, bulk", (void)0, handle = f_benchmark_document_build(runtime, type, source),
@@ -349,8 +349,10 @@ static void f_benchmark_forma(EchoRuntime *echo, const Particle *source, const u
 
   /* The same file read by a program whose type has gained a field. */
   changed = forma_runtime_create(echo, NULL);
-  f_benchmark_check(forma_parser_declarations_register(changed, "struct Particle { uint32_t identifier; float position[3]; float velocity[3]; "
-                                                                "uint8_t alive; double energy; float mass FORMA_DEFAULT(1); };"));
+  f_benchmark_check(forma_parser_declarations_register(changed,
+                                                       "struct Particle { uint32_t identifier; float position[3]; float velocity[3]; "
+                                                       "uint8_t alive; double energy; float mass FORMA_DEFAULT(1); };",
+                                                       NULL));
   NEXUS_PROGRAM_ASSERT_ALWAYS(forma_runtime_type_definition_id_find(changed, "Particle", &later), "Particle is registered");
   {
     const FormaOpenDescriptor read  = {FOM_READ, FVL_FULL, FALSE};

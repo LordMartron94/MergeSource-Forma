@@ -29,7 +29,7 @@ static void f_test_round_trip(FormaRuntime *runtime, const FTestWorld *world) {
   F_TEST_OK(forma_format_read(runtime, text, &read));
   if (read != NULL) {
     FormaTypeDefinitionID root  = 0U;
-    FormaRecordIndex index = 0U;
+    FormaRecordIndex      index = 0U;
 
     F_TEST_REQUIRE(forma_table_record_count_get(read, world->agent) == 38U);
     F_TEST_REQUIRE(!forma_table_record_is_live(read, world->agent, 3U));
@@ -73,20 +73,22 @@ static void f_test_values(FormaRuntime *runtime) {
   FormaTypeDefinitionID    edge;
   const byte              *record;
   byte                    *written;
-  FormaRecordIndex index = 0U;
+  FormaRecordIndex         index = 0U;
   const char              *text;
 
   F_TEST_OK(forma_parser_declarations_register(
-      runtime, "typedef uint32_t Handle FORMA_STRICT;\n"
-               "FORMA_OPAQUE(Guid, 8, 4);\n"
-               "struct Edge { double a; double b; double c; float d; int64_t low; uint64_t high; int8_t small; char *words;\n"
-               "  float half[2] FORMA_DEFAULT((0.5, 0.5)); Handle handle; Guid guid; uint128 big; };"));
+      runtime,
+      "typedef uint32_t Handle FORMA_STRICT;\n"
+      "FORMA_OPAQUE(Guid, 8, 4);\n"
+      "struct Edge { double a; double b; double c; float d; int64_t low; uint64_t high; int8_t small; char *words;\n"
+      "  float half[2] FORMA_DEFAULT((0.5, 0.5)); Handle handle; Guid guid; uint128 big; };",
+      NULL));
   edge   = f_test_type(runtime, "Edge");
   handle = forma_handle_create(runtime);
   F_TEST_OK(forma_table_record_append(handle, edge, &index));
   written = (byte *)forma_table_record_edit(handle, edge, index);
 
-  forma_field_number_set(written, f_test_field(runtime, edge, "small"), -1000.0);
+  forma_field_real_set(written, f_test_field(runtime, edge, "small"), -1000.0);
   *(real64 *)(void *)(written + f_test_field(runtime, edge, "a").offset)    = 0.1;
   *(real64 *)(void *)(written + f_test_field(runtime, edge, "b").offset)    = 1.0e308 * 10.0;
   *(real64 *)(void *)(written + f_test_field(runtime, edge, "c").offset)    = -5e-324;
@@ -133,12 +135,12 @@ static void f_test_numbers(FormaRuntime *runtime) {
   byte                    *record;
   char                    *words;
   uint32                   offset;
-  FormaRecordIndex index = 0U;
+  FormaRecordIndex         index = 0U;
   uint32                   i;
   uint32                   j;
   const char              *text;
 
-  F_TEST_OK(forma_parser_declarations_register(runtime, "struct Numbers { double all[10]; char *words; };"));
+  F_TEST_OK(forma_parser_declarations_register(runtime, "struct Numbers { double all[10]; char *words; };", NULL));
   numbers = f_test_type(runtime, "Numbers");
   handle  = forma_handle_create(runtime);
   words   = (char *)nexus_memory_allocate(20001U);

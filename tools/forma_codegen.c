@@ -34,7 +34,7 @@ static int forma_codegen_tool_run(FormaRuntime *runtime, const char *declaration
     return forma_codegen_tool_report(error, declarations);
   }
 
-  error = forma_parser_declarations_register(runtime, source);
+  error = forma_parser_declarations_register(runtime, source, NULL);
   nexus_memory_deallocate(source);
 
   if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {

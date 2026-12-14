@@ -186,8 +186,9 @@ static boolean f_transform_bytes_are_same(const FormaTransformCopy *copy, FormaT
   const FormaRuntime *runtime = copy->destination->runtime;
 
   /* Into another document, a text or list has to be copied with what it names. */
-  return (boolean)((f_transform_is_in_place(copy) || !forma_runtime_type_get(runtime, forma_runtime_type_get(runtime, to_type)->base)->holds_storage) &&
-                   forma_transform_types_match(copy->source_runtime, from_type, runtime, to_type));
+  return (
+      boolean)((f_transform_is_in_place(copy) || !forma_runtime_type_get(runtime, forma_runtime_type_get(runtime, to_type)->base)->holds_storage) &&
+               forma_transform_types_match(copy->source_runtime, from_type, runtime, to_type));
 }
 
 /* Returns by value: working out a plan for a nested struct may move the list. */
@@ -213,7 +214,7 @@ static FormaTransformPlan f_transform_plan_get(FormaTransformCopy *copy, FormaTy
   plan.source_type    = source_type;
   plan.type           = type;
   plan.steps_count    = 0U;
-  plan.steps       = (FormaTransformStep *)nexus_memory_allocate((target->info.t_struct.ordered_fields_count + 1U) * NEXUS_SIZEOF(*plan.steps));
+  plan.steps          = (FormaTransformStep *)nexus_memory_allocate((target->info.t_struct.ordered_fields_count + 1U) * NEXUS_SIZEOF(*plan.steps));
 
   for (i = 0U; i < target->info.t_struct.ordered_fields_count; i++) {
     /* Unchanged structs keep their field order, so the same position is tried first. */
@@ -261,6 +262,17 @@ static boolean f_transform_is_number(FormaRepresentation representation) {
   return (boolean)(representation <= FFR_REAL64 || representation == FFR_ENUM);
 }
 
+/* Copies a number between two layouts; integers stay integers, so large ones keep every bit. */
+static void f_transform_number_copy(const void *source, FormaField from, void *destination, FormaField into) {
+  if (from.representation == FFR_REAL32 || from.representation == FFR_REAL64) {
+    forma_field_real_set(destination, into, forma_field_real_get(source, from));
+  } else if (from.representation <= FFR_UINT64 || from.representation == FFR_REFERENCE) {
+    forma_field_uint_set(destination, into, forma_field_uint_get(source, from));
+  } else {
+    forma_field_int_set(destination, into, forma_field_int_get(source, from));
+  }
+}
+
 /* Converts a number or enum, noting when the value cannot be carried exactly. */
 static void f_transform_number_convert(FormaTransformCopy *copy, FormaTypeDefinitionID source_type, const byte *source_value,
                                        FormaTypeDefinitionID destination_type, byte *destination_value) {
@@ -285,7 +297,7 @@ static void f_transform_number_convert(FormaTransformCopy *copy, FormaTypeDefini
     const char *name = NULL;
     real64      number;
 
-    number = forma_field_number_get(source_value, from_field);
+    number = forma_field_real_get(source_value, from_field);
 
     for (i = 0U; from->representation == FFR_ENUM && i < from->info.t_enum.values_count; i++) {
       if ((real64)from->info.t_enum.values[i].value == number) {
@@ -384,13 +396,29 @@ static void f_transform_number_convert(FormaTransformCopy *copy, FormaTypeDefini
   }
 
   {
-    real64 number = forma_field_number_get(source_value, from_field);
+    real64 number = forma_field_real_get(source_value, from_field);
 
-    forma_field_number_set(destination_value, to_field, number);
+    forma_field_real_set(destination_value, to_field, number);
 
     /* NaN is carried by the reals and compares unequal to itself. */
-    if (forma_field_number_get(destination_value, to_field) != number && number == number) {
+    if (forma_field_real_get(destination_value, to_field) != number && number == number) {
       copy->data_loss = TRUE;
+    }
+
+    /* A large integer is already rounded as a real64 above, so its own bits say whether a real holds it. */
+    if (from->representation <= FFR_INT64 && (target->representation == FFR_REAL32 || target->representation == FFR_REAL64)) {
+      uint64 magnitude = forma_field_uint_get(source_value, from_field);
+      uint32 mantissa  = target->representation == FFR_REAL32 ? 24U : 53U;
+
+      if (from->representation >= FFR_INT8) {
+        int64 integer = forma_field_int_get(source_value, from_field);
+
+        magnitude = integer < 0 ? 0U - (uint64)integer : (uint64)integer;
+      }
+
+      if (magnitude != 0U && (magnitude >> nexus_bits_uint64_trailing_zeros(magnitude)) >= ((uint64)1U << mantissa)) {
+        copy->data_loss = TRUE;
+      }
     }
   }
 }
@@ -536,7 +564,7 @@ static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaType
     FormaField field  = {0U, 0U, 0U};
 
     field.representation = (uint16)target->representation;
-    forma_field_number_set(destination_value, field, number);
+    forma_field_real_set(destination_value, field, number);
 
     return error;
   }
@@ -545,7 +573,7 @@ static NexusError *f_transform_value_convert(FormaTransformCopy *copy, FormaType
     FormaField field = {0U, 0U, 0U};
 
     field.representation = (uint16)from->representation;
-    target->info.opaque.from_number(destination_value, forma_field_number_get(source_value, field), target->info.opaque.user_data);
+    target->info.opaque.from_number(destination_value, forma_field_real_get(source_value, field), target->info.opaque.user_data);
 
     return error;
   }
@@ -689,8 +717,7 @@ static NexusError *f_transform_records_convert(FormaTransformCopy *copy, const F
   table->slot_count = source_table->slot_count;
 
   /* An unchanged table without texts or lists is taken segment by segment: its records, then their live bits. */
-  if (table->shift == source_table->shift && table->stride == source_table->stride &&
-      f_transform_bytes_are_same(copy, source_type, table->type)) {
+  if (table->shift == source_table->shift && table->stride == source_table->stride && f_transform_bytes_are_same(copy, source_type, table->type)) {
     for (i = 0U; i < table->segments_count && i < source_table->segments_count; i++) {
       uint64 first = (((uint64)1U << i) - 1U) << table->shift;
       uint64 used  = (uint64)1U << (table->shift + i);
@@ -1057,7 +1084,7 @@ NexusError *forma_transform_records_import(const FormaTransform *transform, Form
   table            = forma_storage_table_find(handle, transform->type);
 
   for (i = 0U; i < count; i++) {
-    const byte *member = source + ((uint_large)i * transform->struct_size);
+    const byte      *member = source + ((uint_large)i * transform->struct_size);
     byte            *record;
     uint32           segment;
     FormaRecordIndex local;
@@ -1070,7 +1097,7 @@ NexusError *forma_transform_records_import(const FormaTransform *transform, Form
       if (operation->kind == FTOK_COPY) {
         nexus_memory_bytes_copy(member + operation->member.offset, record + operation->record.offset, operation->size);
       } else if (operation->kind == FTOK_NUMBER) {
-        forma_field_number_set(record, operation->record, forma_field_number_get(member, operation->member));
+        f_transform_number_copy(member, operation->member, record, operation->record);
       } else {
         const char *text;
 
@@ -1102,8 +1129,7 @@ NexusError *forma_transform_records_export(const FormaTransform *transform, cons
     const byte *record = (const byte *)forma_table_record_get(handle, transform->type, first_index + i);
 
     if (record == NULL) {
-      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %llu",
-                                         (unsigned long long)(first_index + i));
+      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_RECORD_NOT_FOUND, "there is no record %llu", (unsigned long long)(first_index + i));
     }
 
     for (j = 0U; j < transform->operations_count; j++) {
@@ -1112,7 +1138,7 @@ NexusError *forma_transform_records_export(const FormaTransform *transform, cons
       if (operation->kind == FTOK_COPY) {
         nexus_memory_bytes_copy(record + operation->record.offset, member + operation->member.offset, operation->size);
       } else if (operation->kind == FTOK_NUMBER) {
-        forma_field_number_set(member, operation->member, forma_field_number_get(record, operation->record));
+        f_transform_number_copy(record, operation->record, member, operation->member);
       } else {
         const char *text = forma_string_get(handle, *(const FormaText *)(const void *)(record + operation->record.offset));
 

@@ -851,7 +851,7 @@ static NexusError *f_format_field_read(FormaFormatReader *reader, const FormaStr
   }
 
   location.representation = (uint16)forma_runtime_type_get(reader->document->runtime, field->type_definition_id)->representation;
-  number                  = forma_field_number_get(value, location);
+  number                  = forma_field_real_get(value, location);
 
   if (location.representation <= FFR_REAL64 &&
       ((metadata->has_minimum && !(number >= metadata->minimum)) || (metadata->has_maximum && !(number <= metadata->maximum)))) {
@@ -1186,7 +1186,7 @@ NexusError *forma_format_read(FormaRuntime *runtime, const char *text, FormaHand
   reader.decoded          = (char *)nexus_memory_allocate(reader.decoded_capacity);
   forma_lexer_initialize(&reader.lexer, text);
 
-  error = forma_parser_declarations_parse(registry, runtime, &reader.lexer);
+  error = forma_parser_declarations_parse(registry, runtime, &reader.lexer, NULL);
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     error = f_format_body_read(&reader);
   }

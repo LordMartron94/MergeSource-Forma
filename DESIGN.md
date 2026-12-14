@@ -36,7 +36,7 @@ One system per file, `src/f_<system>.c`.
 |---|---|
 | runtime | type registry, layout, defaults; calls no file or text-format system |
 | storage | segments, record tables' memory, the text and list heap |
-| table, list, union, string, field | reading and changing values |
+| table, list, union, string, field, record | reading and changing values |
 | schema | types and bookkeeping as stored in a document |
 | handle, journal | opening, committing, locking, recovery |
 | verify | checking an untrusted document; byte order |
@@ -50,8 +50,8 @@ state, root), record table segments and heap segments. A commit that grows the f
 journals the changed old ones, then applies them; the header's generation ties a journal to the state it follows.
 
 ### 6. Structural Coupling (API and Interfaces)
-`forma.h` is the whole interface. Types come from C declarations or registration calls; values are reached by field
-IDs or through generated structs; custom types are coupled by their hooks.
+`forma.h` is the whole interface. Types come from C declarations or registration calls; values are reached by path
+from a record, by resolved fields or through generated structs; custom types are coupled by their hooks.
 
 Three things a client should know:
 - Opening a document registers the types it names that the runtime lacks. A program reading files from strangers

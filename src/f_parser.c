@@ -230,6 +230,9 @@ static boolean f_parser_scalar_find(const char *name, FormaTypeDefinitionID *out
 }
 
 static NexusError *f_parser_dimensions_apply(FormaParser *parser, FormaTypeDefinitionID *type);
+static NexusError *f_parser_members_register(FormaParser *parser, const char *name, boolean is_union, uint32 line, FormaTypeDefinitionID *out_type,
+                                             uint32 depth);
+static NexusError *f_parser_enum_register(FormaParser *parser, const char *name, FormaTypeDefinitionID *out_type);
 static NexusError *f_parser_base_read(FormaParser *parser, FormaToken token, FormaTypeDefinitionID *out_type, boolean *out_is_char, uint32 depth);
 
 /*
@@ -423,9 +426,9 @@ static NexusError *f_parser_base_read(FormaParser *parser, FormaToken token, For
   return forma_parser_type_find(parser->runtime, parser->fallback, name, token.line, out_type);
 }
 
-/* Applies the "[n]" suffixes that follow, the leftmost being the outermost. */
+/* Applies the "[n]" and "[]" suffixes that follow, the leftmost being the outermost; "[]" is a list. */
 static NexusError *f_parser_dimensions_apply(FormaParser *parser, FormaTypeDefinitionID *type) {
-  int64       counts[F_PARSER_DIMENSIONS_MAX] = {0};
+  int64       counts[F_PARSER_DIMENSIONS_MAX] = {0}; /* 0 is a list */
   NexusError *error                           = NEXUS_PROGRAM_ERROR_SUCCESS();
   uint32      count                           = 0U;
 
@@ -434,20 +437,25 @@ static NexusError *f_parser_dimensions_apply(FormaParser *parser, FormaTypeDefin
       return f_parser_unsupported_error(parser->lexer->line, "too many array dimensions");
     }
 
-    error = f_parser_integer_read(parser, 1, FORMA_TYPE_DEFINITION_SIZE_MAX, &counts[count]);
-    if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-      error = f_parser_punctuation_expect(parser, "]");
-    }
+    if (!f_parser_punctuation_take(parser, "]")) {
+      error = f_parser_integer_read(parser, 1, FORMA_TYPE_DEFINITION_SIZE_MAX, &counts[count]);
 
-    if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
-      return error;
+      if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+        error = f_parser_punctuation_expect(parser, "]");
+      }
+
+      if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+        return error;
+      }
     }
 
     count++;
   }
 
   while (count > 0U && error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-    error = forma_runtime_type_definition_register_array(parser->runtime, *type, (uint32)counts[--count], type);
+    count--;
+    error = counts[count] == 0 ? forma_runtime_type_definition_register_list(parser->runtime, *type, type)
+                               : forma_runtime_type_definition_register_array(parser->runtime, *type, (uint32)counts[count], type);
   }
 
   return error;
@@ -460,9 +468,12 @@ static NexusError *f_parser_annotations_read(FormaParser *parser, FormaParserFie
     NexusError *error;
 
     if (forma_lexer_token_is(token, "FORMA_DEFAULT")) {
-      const char *start;
-      const char *end;
-      uint32      depth = 1U;
+      NexusDataList *defines;
+      const char    *start;
+      const char    *end;
+      const char    *kept;
+      uint_large     at;
+      uint32         depth = 1U;
 
       (void)forma_lexer_next(parser->lexer);
       error = f_parser_punctuation_expect(parser, "(");
@@ -470,23 +481,42 @@ static NexusError *f_parser_annotations_read(FormaParser *parser, FormaParserFie
         return error;
       }
 
-      /* The value is kept as written. */
-      token = forma_lexer_next(parser->lexer);
-      start = token.start;
-      end   = token.start;
+      /* The value is kept as written, so the lexer must not put defines' values in place of it. */
+      defines                = parser->lexer->defines;
+      parser->lexer->defines = NULL;
+      token                  = forma_lexer_next(parser->lexer);
+      start                  = token.start;
+      end                    = token.start;
+      kept                   = token.start;
+      at                     = parser->scratch_size;
 
       while (token.kind != FTK_END && (depth > 1U || !forma_lexer_token_is(token, ")"))) {
+        const FormaLexerDefine *define = token.kind == FTK_IDENTIFIER && defines != NULL ? forma_lexer_define_find(defines, token) : NULL;
+
         depth += forma_lexer_token_is(token, "(") ? 1U : 0U;
         depth -= forma_lexer_token_is(token, ")") ? 1U : 0U;
-        end   = token.start + token.length;
+        end = token.start + token.length;
+
+        /* Each piece drops the NUL the one before it ended with. */
+        if (define != NULL) {
+          (void)f_parser_string_keep(parser, kept, (uint_large)(token.start - kept));
+          parser->scratch_size--;
+          (void)f_parser_string_keep(parser, define->value, define->value_length);
+          parser->scratch_size--;
+          kept = end;
+        }
+
         token = forma_lexer_next(parser->lexer);
       }
+
+      parser->lexer->defines = defines;
 
       if (token.kind == FTK_END || end == start) {
         return f_parser_syntax_error(token, "a default value and ')'");
       }
 
-      field->default_value = f_parser_string_keep(parser, start, (uint_large)(end - start));
+      (void)f_parser_string_keep(parser, kept, (uint_large)(end - kept));
+      field->default_value = at;
     } else if (forma_lexer_token_is(token, "FORMA_UNIT")) {
       char      *decoded;
       uint_large length;
@@ -572,8 +602,113 @@ static uint_large f_parser_comment_keep(FormaParser *parser) {
   return length == 0U ? 0U : f_parser_string_keep(parser, start, length);
 }
 
+static void f_parser_qualifiers_skip(FormaParser *parser) {
+  while (f_parser_punctuation_take(parser, "const") || f_parser_punctuation_take(parser, "volatile")) {
+  }
+}
+
+/* Passes the braced body the lookahead stands before and returns the token after it. */
+static FormaToken f_parser_body_skip(FormaLexer *ahead) {
+  FormaToken token;
+  uint32     depth = 0U;
+
+  do {
+    token = forma_lexer_next(ahead);
+    depth += forma_lexer_token_is(token, "{") ? 1U : 0U;
+    depth -= forma_lexer_token_is(token, "}") ? 1U : 0U;
+  } while (token.kind != FTK_END && depth > 0U);
+
+  return forma_lexer_next(ahead);
+}
+
+/* The name of a type declared without a tag inside owner: "Owner_member", from the first declarator. */
+static NexusError *f_parser_member_type_name_make(const FormaParser *parser, const char *owner, char *out_name) {
+  FormaLexer ahead        = *parser->lexer;
+  FormaToken token        = f_parser_body_skip(&ahead);
+  uint_large owner_length = nexus_strings_string_length_get(owner);
+
+  while (forma_lexer_token_is(token, "*") || forma_lexer_token_is(token, "FORMA_DEFAULT") || forma_lexer_token_is(token, "FORMA_UNIT") ||
+         forma_lexer_token_is(token, "FORMA_RANGE")) {
+    if (forma_lexer_token_is(token, "*")) {
+      token = forma_lexer_next(&ahead);
+    } else {
+      while (token.kind != FTK_END && !forma_lexer_token_is(token, ")")) {
+        token = forma_lexer_next(&ahead);
+      }
+
+      token = forma_lexer_next(&ahead);
+    }
+  }
+
+  if (token.kind != FTK_IDENTIFIER) {
+    return f_parser_syntax_error(token, "a member name after '}'");
+  }
+
+  if (owner_length + 1U + token.length > F_NAME_LENGTH_MAX) {
+    return f_parser_unsupported_error(token.line, "the name made for a nested type is too long; give it a tag");
+  }
+
+  nexus_memory_bytes_copy(owner, out_name, owner_length);
+  out_name[owner_length] = '_';
+  nexus_memory_bytes_copy(token.start, out_name + owner_length + 1U, token.length);
+  out_name[owner_length + 1U + token.length] = '\0';
+
+  return NEXUS_PROGRAM_ERROR_SUCCESS();
+}
+
+/*
+Reads a member's type. A struct, union or enum with a body is declared here, under its tag or a
+name made from owner and the member.
+*/
+static NexusError *f_parser_member_type_read(FormaParser *parser, const char *owner, FormaToken token, FormaTypeDefinitionID *out_type,
+                                             boolean *out_is_char, uint32 depth) {
+  NexusError *error = NEXUS_PROGRAM_ERROR_SUCCESS();
+  char        name[F_NAME_LENGTH_MAX + 1U];
+  FormaLexer  ahead;
+  FormaToken  next;
+
+  while (forma_lexer_token_is(token, "const") || forma_lexer_token_is(token, "volatile")) {
+    token = forma_lexer_next(parser->lexer);
+  }
+
+  if (!(forma_lexer_token_is(token, "struct") || forma_lexer_token_is(token, "union") || forma_lexer_token_is(token, "enum"))) {
+    return f_parser_base_read(parser, token, out_type, out_is_char, depth);
+  }
+
+  ahead = *parser->lexer;
+  next  = forma_lexer_next(&ahead);
+
+  if (next.kind == FTK_IDENTIFIER) {
+    next = forma_lexer_next(&ahead);
+  }
+
+  if (!forma_lexer_token_is(next, "{")) {
+    return f_parser_base_read(parser, token, out_type, out_is_char, depth);
+  }
+
+  *out_is_char = FALSE;
+
+  if (depth + 1U >= F_VALUE_DEPTH_MAX) {
+    return f_parser_unsupported_error(token.line, "types nest too deeply");
+  }
+
+  if (forma_lexer_token_is(forma_lexer_peek(parser->lexer), "{")) {
+    error = f_parser_member_type_name_make(parser, owner, name);
+  } else {
+    error = f_parser_name_read(parser, name);
+  }
+
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS) {
+    return error;
+  }
+
+  return forma_lexer_token_is(token, "enum")
+             ? f_parser_enum_register(parser, name, out_type)
+             : f_parser_members_register(parser, name, forma_lexer_token_is(token, "union"), token.line, out_type, depth + 1U);
+}
+
 /* Reads "{ fields }" into fields. */
-static NexusError *f_parser_members_read(FormaParser *parser, NexusDataList *fields) {
+static NexusError *f_parser_members_read(FormaParser *parser, const char *owner, NexusDataList *fields, uint32 depth) {
   NexusError *error = f_parser_punctuation_expect(parser, "{");
 
   while (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
@@ -603,7 +738,7 @@ static NexusError *f_parser_members_read(FormaParser *parser, NexusDataList *fie
     field.comment      = comment;
     field.has_metadata = (boolean)(comment != 0U);
 
-    error = f_parser_base_read(parser, token, &base, &is_char, 0U);
+    error = f_parser_member_type_read(parser, owner, token, &base, &is_char, depth);
 
     while (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
       FormaParserField declared = field;
@@ -611,10 +746,12 @@ static NexusError *f_parser_members_read(FormaParser *parser, NexusDataList *fie
       char             name[F_NAME_LENGTH_MAX + 1U];
 
       declared.type = base;
-      error         = f_parser_annotations_read(parser, &declared);
+      f_parser_qualifiers_skip(parser);
+      error = f_parser_annotations_read(parser, &declared);
 
       while (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && f_parser_punctuation_take(parser, "*")) {
         stars++;
+        f_parser_qualifiers_skip(parser);
       }
 
       if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
@@ -664,16 +801,17 @@ static NexusError *f_parser_members_read(FormaParser *parser, NexusDataList *fie
 }
 
 /* Registers a struct or union from its members. */
-static NexusError *f_parser_members_register(FormaParser *parser, const char *name, boolean is_union, uint32 line, FormaTypeDefinitionID *out_type) {
+static NexusError *f_parser_members_register(FormaParser *parser, const char *name, boolean is_union, uint32 line, FormaTypeDefinitionID *out_type,
+                                             uint32 depth) {
   NexusDataList              *fields = nexus_data_list_create(NEXUS_SIZEOF(FormaParserField), 16U);
   FormaStructFieldDefinition *definitions;
   NexusError                 *error;
   uint_large                  count;
   uint_large                  i;
+  uint_large                  mark = parser->scratch_size; /* a type declared inside another leaves its strings */
 
-  parser->scratch_size = 1U;
-  error                = f_parser_members_read(parser, fields);
-  count                = nexus_data_list_length_get(fields);
+  error = f_parser_members_read(parser, name, fields, depth);
+  count = nexus_data_list_length_get(fields);
 
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && (count == 0U || count > UINT16_MAX_VAL)) {
     error = f_parser_unsupported_error(line, "a struct or union needs between 1 and 65535 fields");
@@ -700,6 +838,7 @@ static NexusError *f_parser_members_register(FormaParser *parser, const char *na
   }
 
   nexus_data_list_destroy(fields);
+  parser->scratch_size = mark;
 
   return error;
 }
@@ -712,8 +851,7 @@ static NexusError *f_parser_enum_register(FormaParser *parser, const char *name,
   int64                     next  = 0;
   uint_large                count;
   uint_large                i;
-
-  parser->scratch_size = 1U;
+  uint_large                mark = parser->scratch_size;
 
   while (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && !f_parser_punctuation_take(parser, "}")) {
     FormaEnumValueDefinition value;
@@ -766,6 +904,7 @@ static NexusError *f_parser_enum_register(FormaParser *parser, const char *name,
 
   nexus_data_list_destroy(values);
   nexus_data_list_destroy(names);
+  parser->scratch_size = mark;
 
   return error;
 }
@@ -773,16 +912,7 @@ static NexusError *f_parser_enum_register(FormaParser *parser, const char *name,
 /* The name that follows a braced body, found without consuming anything. */
 static NexusError *f_parser_trailing_name_find(const FormaParser *parser, char *out_name) {
   FormaLexer ahead = *parser->lexer;
-  FormaToken token;
-  uint32     depth = 0U;
-
-  do {
-    token = forma_lexer_next(&ahead);
-    depth += forma_lexer_token_is(token, "{") ? 1U : 0U;
-    depth -= forma_lexer_token_is(token, "}") ? 1U : 0U;
-  } while (token.kind != FTK_END && depth > 0U);
-
-  token = forma_lexer_next(&ahead);
+  FormaToken token = f_parser_body_skip(&ahead);
 
   if (token.kind != FTK_IDENTIFIER || !forma_lexer_token_copy(token, out_name, F_NAME_LENGTH_MAX + 1U)) {
     return f_parser_syntax_error(token, "a type name after '}'");
@@ -791,7 +921,7 @@ static NexusError *f_parser_trailing_name_find(const FormaParser *parser, char *
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
-static NexusError *f_parser_typedef_read(FormaParser *parser) {
+static NexusError *f_parser_typedef_read(FormaParser *parser, FormaTypeDefinitionID *out_struct) {
   FormaToken            token = forma_lexer_next(parser->lexer);
   FormaTypeDefinitionID type  = 0U;
   NexusError           *error;
@@ -832,10 +962,14 @@ static NexusError *f_parser_typedef_read(FormaParser *parser) {
       }
 
       if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
-        error = is_enum ? f_parser_enum_register(parser, name, &type) : f_parser_members_register(parser, name, is_union, token.line, &type);
+        error = is_enum ? f_parser_enum_register(parser, name, &type) : f_parser_members_register(parser, name, is_union, token.line, &type, 0U);
       }
 
       if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+        if (is_struct && out_struct != NULL) {
+          *out_struct = type;
+        }
+
         (void)forma_lexer_next(parser->lexer);
         error = f_parser_punctuation_expect(parser, ";");
       }
@@ -862,7 +996,11 @@ static NexusError *f_parser_typedef_read(FormaParser *parser) {
     }
   }
 
+  f_parser_qualifiers_skip(parser);
+
   if (f_parser_punctuation_take(parser, "*")) {
+    f_parser_qualifiers_skip(parser);
+
     if (is_char) {
       type = FBTD_TEXT;
     } else {
@@ -955,7 +1093,7 @@ static NexusError *f_parser_opaque_read(FormaParser *parser) {
   return forma_runtime_type_definition_register_opaque(parser->runtime, &descriptor, NULL);
 }
 
-NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRuntime *fallback, FormaLexer *lexer) {
+NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRuntime *fallback, FormaLexer *lexer, FormaTypeDefinitionID *out_type) {
   FormaParser parser;
   NexusError *error = NEXUS_PROGRAM_ERROR_SUCCESS();
 
@@ -970,7 +1108,7 @@ NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRun
 
   while (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     FormaToken            token = forma_lexer_peek(lexer);
-    FormaTypeDefinitionID type;
+    FormaTypeDefinitionID type  = 0U;
     char                  name[F_NAME_LENGTH_MAX + 1U];
 
     if (!(forma_lexer_token_is(token, "typedef") || forma_lexer_token_is(token, "struct") || forma_lexer_token_is(token, "union") ||
@@ -981,7 +1119,7 @@ NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRun
     token = forma_lexer_next(lexer);
 
     if (forma_lexer_token_is(token, "typedef")) {
-      error = f_parser_typedef_read(&parser);
+      error = f_parser_typedef_read(&parser, out_type);
     } else if (forma_lexer_token_is(token, "FORMA_OPAQUE")) {
       error = f_parser_opaque_read(&parser);
     } else {
@@ -996,10 +1134,15 @@ NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRun
         continue;
       }
 
-      error = forma_lexer_token_is(token, "enum") ? f_parser_enum_register(&parser, name, &type)
-                                                  : f_parser_members_register(&parser, name, forma_lexer_token_is(token, "union"), token.line, &type);
+      error = forma_lexer_token_is(token, "enum")
+                  ? f_parser_enum_register(&parser, name, &type)
+                  : f_parser_members_register(&parser, name, forma_lexer_token_is(token, "union"), token.line, &type, 0U);
 
       if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
+        if (forma_lexer_token_is(token, "struct") && out_type != NULL) {
+          *out_type = type;
+        }
+
         error = f_parser_punctuation_expect(&parser, ";");
       }
     }
@@ -1011,15 +1154,19 @@ NexusError *forma_parser_declarations_parse(FormaRuntime *target, const FormaRun
   return error;
 }
 
-NexusError *forma_parser_declarations_register(FormaRuntime *runtime, const char *source) {
-  FormaLexer  lexer;
-  NexusError *error;
+NexusError *forma_parser_declarations_register(FormaRuntime *runtime, const char *source, FormaTypeDefinitionID *out_type) {
+  FormaTypeDefinitionID last = FBTD_UINT8; /* no source defines a built-in, so this means none */
+  NexusDataList        *defines;
+  FormaLexer            lexer;
+  NexusError           *error;
 
   NEXUS_PROGRAM_PRECONDITION(runtime != NULL, "runtime must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(source != NULL, "source must not be NULL");
 
+  defines = nexus_data_list_create(NEXUS_SIZEOF(FormaLexerDefine), 8U);
   forma_lexer_initialize(&lexer, source);
-  error = forma_parser_declarations_parse(runtime, NULL, &lexer);
+  lexer.defines = defines;
+  error         = forma_parser_declarations_parse(runtime, NULL, &lexer, &last);
 
   if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS) {
     FormaToken token = forma_lexer_next(&lexer);
@@ -1027,6 +1174,16 @@ NexusError *forma_parser_declarations_register(FormaRuntime *runtime, const char
     if (token.kind != FTK_END) {
       error = f_parser_syntax_error(token, "a declaration");
     }
+  }
+
+  nexus_data_list_destroy(defines);
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && out_type != NULL) {
+    if (last == FBTD_UINT8) {
+      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND, "the source defines no struct");
+    }
+
+    *out_type = last;
   }
 
   return error;

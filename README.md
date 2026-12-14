@@ -8,23 +8,33 @@ memory costs what is used of it: opening a 1.2 GB document and reading one recor
 
 ```c
 FormaTypeDefinitionID agent;
-FormaField            energy;
 FormaHandle          *handle;
-FormaRecordIndex      index;
+FormaRecord           ada;
 
 /* Error checks left out. */
-forma_parser_declarations_register(runtime, "struct Agent { char *name; double energy FORMA_DEFAULT(1); };");
-forma_runtime_type_definition_id_find(runtime, "Agent", &agent);
-forma_field_resolve(runtime, agent, "energy", &energy);
+forma_parser_declarations_register(runtime,
+                                   "struct Item { char *name; float weight; };"
+                                   "struct Agent { char *name; uint64_t id; struct Item items[]; };",
+                                   &agent); /* the last struct declared */
 
 handle = forma_handle_create(runtime);
-forma_table_record_append(handle, agent, &index);
-forma_field_number_set(forma_table_record_edit(handle, agent, index), energy, 0.5);
+forma_record_append(handle, agent, &ada);
+forma_record_text_set(ada, "name", "Ada");
+forma_record_uint_set(ada, "id", 7U);
+forma_record_text_set(ada, "items[+].name", "sword"); /* appends */
+forma_record_real_set(ada, "items[-1].weight", 3.0);  /* the last one */
 forma_handle_save_as(handle, "agents.forma");
 
 /* From here on, forma_handle_commit makes the changes durable. */
 forma_handle_destroy(handle);
 ```
+
+A path looks its names up on every call. In a loop over many records, resolve a `FormaField` once with
+`forma_field_resolve` and use the `forma_field_*` calls on borrowed records, or take a span.
+
+Declarations take the C scalar types, `char *` as text, `T *` to a struct as a link, `T name[]` as a growable list,
+structs, unions and enums declared where they are used, `#define` constants, and `FORMA_DEFAULT`, `FORMA_UNIT` and
+`FORMA_RANGE`.
 
 - Opening checks that the file is a sound Forma document. Ask for full verification (`FVL_FULL`) when the file comes
   from someone else.

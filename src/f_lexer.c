@@ -11,9 +11,108 @@ static boolean f_lexer_is_word(char character) {
                    f_lexer_is_digit(character));
 }
 
+const FormaLexerDefine *forma_lexer_define_find(const NexusDataList *defines, FormaToken token) {
+  const FormaLexerDefine *entries = (const FormaLexerDefine *)nexus_data_list_data_get_const(defines);
+  uint_large              i;
+
+  /* From the latest, so a second definition of a name wins; only those written before the token count. */
+  for (i = nexus_data_list_length_get(defines); i > 0U; i--) {
+    const FormaLexerDefine *define = entries + (i - 1U);
+
+    if (define->name < token.start && define->name_length == token.length && nexus_memory_bytes_equal(define->name, token.start, token.length)) {
+      return define;
+    }
+  }
+
+  return NULL;
+}
+
+/* Nothing but space or a comment is left of a preprocessor line. */
+static boolean f_lexer_rest_is_blank(const char *cursor, const char *end) {
+  while (cursor < end && (*cursor == ' ' || *cursor == '\t' || *cursor == '\r')) {
+    cursor++;
+  }
+
+  return (boolean)(cursor >= end || (cursor[0] == '/' && (cursor[1] == '/' || cursor[1] == '*')));
+}
+
+/*
+Keeps "#define NAME value" when the value is one number or name, perhaps in parentheses. The rest of
+the line is looked at rather than lexed: lexing past it would run through every line that follows.
+*/
+static void f_lexer_define_keep(NexusDataList *defines, const char *line, const char *end) {
+  const FormaLexerDefine *earlier;
+  FormaLexerDefine        define;
+  FormaLexer              inner;
+  FormaToken              token;
+  FormaToken              name;
+  FormaToken              value;
+  uint_large              count  = nexus_data_list_length_get(defines);
+  uint32                  opened = 0U;
+
+  /* A lookahead passes a line before the reader itself does. */
+  if (count > 0U && ((const FormaLexerDefine *)nexus_data_list_data_get_const(defines))[count - 1U].name > line) {
+    return;
+  }
+
+  if (f_lexer_rest_is_blank(line + 1, end)) {
+    return;
+  }
+
+  forma_lexer_initialize(&inner, line + 1);
+
+  token = forma_lexer_next(&inner);
+
+  if (!forma_lexer_token_is(token, "define") || f_lexer_rest_is_blank(inner.cursor, end)) {
+    return;
+  }
+
+  /* A '(' right after the name makes it a macro with parameters; no value makes it a flag. */
+  name = forma_lexer_next(&inner);
+
+  if (name.start >= end || name.kind != FTK_IDENTIFIER || *inner.cursor == '(' || f_lexer_rest_is_blank(inner.cursor, end)) {
+    return;
+  }
+
+  for (value = forma_lexer_next(&inner); forma_lexer_token_is(value, "(") && !f_lexer_rest_is_blank(inner.cursor, end);
+       value = forma_lexer_next(&inner)) {
+    opened++;
+  }
+
+  if (value.start >= end || (value.kind != FTK_NUMBER && value.kind != FTK_IDENTIFIER)) {
+    return;
+  }
+
+  for (; opened > 0U; opened--) {
+    if (f_lexer_rest_is_blank(inner.cursor, end)) {
+      return;
+    }
+
+    token = forma_lexer_next(&inner);
+
+    if (!forma_lexer_token_is(token, ")")) {
+      return;
+    }
+  }
+
+  if (!f_lexer_rest_is_blank(inner.cursor, end)) {
+    return;
+  }
+
+  earlier = value.kind == FTK_IDENTIFIER ? forma_lexer_define_find(defines, value) : NULL;
+
+  define.name         = name.start;
+  define.name_length  = name.length;
+  define.value        = earlier == NULL ? value.start : earlier->value;
+  define.value_length = earlier == NULL ? value.length : earlier->value_length;
+  define.kind         = earlier == NULL ? value.kind : earlier->kind;
+  (void)nexus_data_list_append(defines, &define);
+}
+
 void forma_lexer_initialize(FormaLexer *lexer, const char *source) {
   NEXUS_PROGRAM_PRECONDITION(lexer != NULL && source != NULL, "lexer and source must not be NULL");
 
+  lexer->defines        = NULL;
   lexer->cursor         = source;
   lexer->line           = 1U;
   lexer->line_is_blank  = TRUE;
@@ -65,6 +164,8 @@ FormaToken forma_lexer_next(FormaLexer *lexer) {
       lexer->comment_length = (uint_large)(cursor - start);
     } else if (*cursor == '#' && lexer->line_is_blank) {
       /* A preprocessor line, with its backslash continuations. */
+      const char *line = cursor;
+
       while (*cursor != '\0' && *cursor != '\n') {
         if (cursor[0] == '\\' && cursor[1] == '\n') {
           lexer->line++;
@@ -72,6 +173,10 @@ FormaToken forma_lexer_next(FormaLexer *lexer) {
         }
 
         cursor++;
+      }
+
+      if (lexer->defines != NULL) {
+        f_lexer_define_keep(lexer->defines, line, cursor);
       }
     } else {
       break;
@@ -117,6 +222,16 @@ FormaToken forma_lexer_next(FormaLexer *lexer) {
 
   token.length  = (uint_large)(cursor - token.start);
   lexer->cursor = cursor;
+
+  if (token.kind == FTK_IDENTIFIER && lexer->defines != NULL) {
+    const FormaLexerDefine *define = forma_lexer_define_find(lexer->defines, token);
+
+    if (define != NULL) {
+      token.kind   = define->kind;
+      token.start  = define->value;
+      token.length = define->value_length;
+    }
+  }
 
   return token;
 }

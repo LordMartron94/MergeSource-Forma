@@ -16,8 +16,7 @@ static FormaTypeDefinitionID f_list_element_get(const FormaHandle *handle, Forma
   return definition->info.list.element;
 }
 
-/* The elements of a list whose count fits its block, or NULL. */
-static byte *f_list_data_find(const FormaHandle *handle, uint32 element_size, FormaList list, uint64 *out_capacity) {
+byte *forma_list_data_find(const FormaHandle *handle, uint32 element_size, FormaList list, uint64 *out_capacity) {
   uint64 capacity;
   byte  *data = forma_storage_block_get(handle, list._block, &capacity);
 
@@ -34,7 +33,7 @@ const void *forma_list_get(const FormaHandle *handle, FormaTypeDefinitionID list
   FormaTypeDefinitionID element = f_list_element_get(handle, list_type);
   uint64                capacity;
 
-  return list.count == 0U ? NULL : f_list_data_find(handle, forma_runtime_type_get(handle->runtime, element)->size, list, &capacity);
+  return list.count == 0U ? NULL : forma_list_data_find(handle, forma_runtime_type_get(handle->runtime, element)->size, list, &capacity);
 }
 
 void *forma_list_edit(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList list) {
@@ -47,7 +46,7 @@ void *forma_list_edit(FormaHandle *handle, FormaTypeDefinitionID list_type, Form
     return NULL;
   }
 
-  data = f_list_data_find(handle, size, list, &capacity);
+  data = forma_list_data_find(handle, size, list, &capacity);
   if (data != NULL) {
     forma_storage_dirty_mark(handle, list._block * F_HEAP_UNIT, ((uint64)list.count * size) + 8U);
   }
@@ -86,7 +85,7 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
   }
 
   capacity  = 0U;
-  data      = list->count == 0U && list->_block == 0U ? NULL : f_list_data_find(handle, size, *list, &capacity);
+  data      = list->count == 0U && list->_block == 0U ? NULL : forma_list_data_find(handle, size, *list, &capacity);
   old_count = data == NULL ? 0U : list->count;
 
   if (count <= old_count) {
@@ -101,7 +100,8 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
       list->_block = 0U;
     } else {
       nexus_memory_bytes_clear(data + ((uint_large)count * size), (uint_large)(old_count - count) * size);
-      forma_storage_dirty_mark(handle, list->_block * F_HEAP_UNIT, ((uint64)old_count * size) + 8U);
+      forma_storage_dirty_mark(handle, (list->_block * F_HEAP_UNIT) + F_HEAP_BLOCK_HEADER + ((uint64)count * size),
+                               (uint64)(old_count - count) * size);
     }
 
     list->count = count;
@@ -148,7 +148,11 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
   }
 
   list->count = count;
-  forma_storage_dirty_mark(handle, list->_block * F_HEAP_UNIT, ((uint64)count * size) + 8U);
+
+  /* Only the new elements: a block that moved was marked whole when it was allocated, and marking the
+     whole list on every append would make appending in a loop quadratic. */
+  forma_storage_dirty_mark(handle, (list->_block * F_HEAP_UNIT) + F_HEAP_BLOCK_HEADER + ((uint64)old_count * size),
+                           (uint64)(count - old_count) * size);
 
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
@@ -157,6 +161,7 @@ NexusError *forma_list_append(FormaHandle *handle, FormaTypeDefinitionID list_ty
   NexusError *error;
   byte       *data;
   uint32      size;
+  uint64      capacity;
 
   NEXUS_PROGRAM_PRECONDITION(list != NULL, "list must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(out_element != NULL, "out_element must not be NULL");
@@ -171,7 +176,7 @@ NexusError *forma_list_append(FormaHandle *handle, FormaTypeDefinitionID list_ty
   }
 
   size         = forma_runtime_type_get(handle->runtime, f_list_element_get(handle, list_type))->size;
-  data         = (byte *)forma_list_edit(handle, list_type, *list);
+  data         = forma_list_data_find(handle, size, *list, &capacity);
   *out_element = data + ((uint_large)(list->count - 1U) * size);
 
   return NEXUS_PROGRAM_ERROR_SUCCESS();

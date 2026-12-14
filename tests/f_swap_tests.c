@@ -43,7 +43,7 @@ int main(void) {
   little = (boolean)(*(const byte *)(const void *)&value == 1U);
   value  = little ? 0x44332211U : 0x11223344U;
 
-  F_TEST_OK(forma_parser_declarations_register(test.runtime, "struct Marked { uint32_t number; };"));
+  F_TEST_OK(forma_parser_declarations_register(test.runtime, "struct Marked { uint32_t number; };", NULL));
   marked = f_test_type(test.runtime, "Marked");
   number = f_test_field(test.runtime, marked, "number");
   handle = forma_handle_create(test.runtime);

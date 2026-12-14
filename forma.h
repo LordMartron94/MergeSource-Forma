@@ -975,22 +975,260 @@ Complexity: O(path length plus fields).
 */
 extern NexusError *forma_field_resolve(FormaRuntime *runtime, FormaTypeDefinitionID type, const char *path, FormaField *out_field);
 
+/* Summary: the address of a field inside a record borrowed for reading. */
+static NEXUS_MAYBE_UNUSED const void *forma_field_pointer_get(const void *record, FormaField field) {
+  return (const byte *)record + field.offset;
+}
+
 /* Summary: the address of a field inside a record borrowed for writing. */
-static NEXUS_MAYBE_UNUSED void *forma_field_pointer_get(void *record, FormaField field) {
+static NEXUS_MAYBE_UNUSED void *forma_field_pointer_edit(void *record, FormaField field) {
   return (byte *)record + field.offset;
 }
 
 /*
-Summary: reads any numeric field, enum, boolean or link as a real64.
-Returns: the value; zero for a field that is not a number.
+Summary: reads any numeric field, enum, boolean or link as a signed integer.
+Returns: the value, saturated to int64; zero for a field that is not a number.
 */
-extern real64 forma_field_number_get(const void *record, FormaField field);
+extern int64 forma_field_int_get(const void *record, FormaField field);
 
 /*
-Summary: writes a number into a numeric field, enum, boolean or link, saturating at the type's limits.
+Summary: reads any numeric field, enum, boolean or link as an unsigned integer.
+Returns: the value, zero when negative or for a field that is not a number.
+*/
+extern uint64 forma_field_uint_get(const void *record, FormaField field);
+
+/*
+Summary: reads any numeric field, enum, boolean or link as a real64.
+Returns: the value, rounded past 2^53; zero for a field that is not a number.
+*/
+extern real64 forma_field_real_get(const void *record, FormaField field);
+
+/*
+Summary: writes a signed integer into a numeric field, enum, boolean or link, saturating at its limits.
 Errors: a field that is not a number asserts.
 */
-extern void forma_field_number_set(void *record, FormaField field, real64 number);
+extern void forma_field_int_set(void *record, FormaField field, int64 value);
+
+/*
+Summary: writes an unsigned integer into a numeric field, enum, boolean or link, saturating at its limits.
+Errors: a field that is not a number asserts.
+*/
+extern void forma_field_uint_set(void *record, FormaField field, uint64 value);
+
+/*
+Summary: writes a real into a numeric field, enum, boolean or link, saturating at its limits.
+Errors: a field that is not a number asserts.
+*/
+extern void forma_field_real_set(void *record, FormaField field, real64 value);
+
+/*
+Summary: reads a text field.
+Returns: as forma_string_get.
+Errors: NULL arguments or a field that is not text assert.
+*/
+extern const char *forma_field_text_get(const FormaHandle *handle, const void *record, FormaField field);
+
+/*
+Summary: stores a copy of text in a text field of a record borrowed for writing.
+Errors: as forma_string_set; a field that is not text asserts.
+*/
+extern NexusError *forma_field_text_set(FormaHandle *handle, void *record, FormaField field, const char *text);
+
+/*
+Summary: borrows a list field's elements for reading.
+Params: out_count  out; nullable; zero when the result is NULL
+Returns: as forma_list_get.
+Errors: a field that is not a list asserts.
+*/
+extern const void *forma_field_list_get(const FormaHandle *handle, const void *record, FormaField field, uint32 *out_count);
+
+/*
+Summary: borrows a list field's elements for writing and marks all of them changed.
+Params: out_count  out; nullable; zero when the result is NULL
+Returns: as forma_list_edit.
+Errors: a field that is not a list asserts.
+*/
+extern void *forma_field_list_edit(FormaHandle *handle, void *record, FormaField field, uint32 *out_count);
+
+/*
+Summary: changes the length of a list field.
+Errors: as forma_list_resize; a field that is not a list asserts.
+*/
+extern NexusError *forma_field_list_resize(FormaHandle *handle, void *record, FormaField field, uint32 count);
+
+/*
+Summary: adds an element to a list field and borrows it for writing.
+Errors: as forma_list_append; a field that is not a list asserts.
+*/
+extern NexusError *forma_field_list_append(FormaHandle *handle, void *record, FormaField field, void **out_element);
+
+/*
+Summary: reads which variant a union field holds and borrows that variant's value.
+Params: out_variant  out; the variant's number in declared order, as stored
+Returns: the value, or NULL when the stored number names no variant.
+Errors: NULL arguments or a field that is not a union assert.
+*/
+extern const void *forma_field_union_get(const FormaHandle *handle, const void *record, FormaField field, uint32 *out_variant);
+
+/*
+Summary: switches a union field to a variant and borrows its storage for writing.
+Description: the value starts over, also when the field already holds this variant.
+Params: out_value  out; NULL on failure
+Errors: as forma_union_select; a NULL out_value or a field that is not a union asserts.
+*/
+extern NexusError *forma_field_union_select(FormaHandle *handle, void *record, FormaField field, uint32 variant, void **out_value);
+
+/* -------------------------------------------------------------------------- */
+/* RECORD                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/*
+Summary: one record of a document, named rather than borrowed, so it stays usable across commits.
+Description:
+  The forma_record_* calls reach a value in it by path: field names joined by
+  dots, with subscripts for arrays and lists.
+
+    name               a field
+    position.x         a field of a nested struct
+    position[1]        an element of an array or list
+    items[-1].weight   the last element; [-2] is the one before it
+    items[+].name      an element appended to the list, in a write
+    payload.words      a union variant; writing it selects that variant
+
+  A link is not followed by a dot: take its record with forma_record_link_get.
+  Every call looks the names up again, so loops over many records are faster
+  with a FormaField resolved once, or with spans.
+Errors:
+  An unknown name, a subscript past the end, a value of another kind, reading a
+  union variant that is not selected, [+] in a read and a record that is not
+  live are programmer errors: they assert in developer builds, and in others
+  reads return zero, FALSE or NULL and writes return an error.
+  A damaged text or list, which full verification rules out, also reads as
+  zero, FALSE or NULL; writing into one returns GLOBAL_FORMA_HANDLE_CORRUPT.
+  Writes return GLOBAL_FORMA_HANDLE_READ_ONLY, CAPACITY or CORRUPT. A write that
+  fails may leave elements appended by [+] and union variants selected.
+*/
+typedef struct FormaRecord {
+  FormaHandle          *handle;
+  FormaRecordIndex      index;
+  FormaTypeDefinitionID type;
+} FormaRecord;
+
+/* Summary: names the record at index, such as a root or one found in a table. */
+static NEXUS_MAYBE_UNUSED FormaRecord forma_record_make(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecordIndex index) {
+  FormaRecord record;
+
+  record.handle = handle;
+  record.index  = index;
+  record.type   = type;
+
+  return record;
+}
+
+/*
+Summary: adds one record holding its fields' defaults and names it.
+Params: out_record  out; written only on success
+Errors: as forma_table_record_append.
+*/
+extern NexusError *forma_record_append(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecord *out_record);
+
+/*
+Summary: reads a number, boolean or enum as a signed integer, saturating.
+*/
+extern int64 forma_record_int_get(FormaRecord record, const char *path);
+
+/*
+Summary: reads a number, boolean or enum as an unsigned integer; negative values read as zero.
+*/
+extern uint64 forma_record_uint_get(FormaRecord record, const char *path);
+
+/*
+Summary: reads a number, boolean or enum as a real64.
+*/
+extern real64 forma_record_real_get(FormaRecord record, const char *path);
+
+/*
+Summary: reads a text, or the name of an enum's value.
+Returns:
+  A NUL-terminated string; NULL for a damaged text or a number the enum does not declare.
+Ownership:
+  A text is borrowed until it is set again or its record removed; an enum name
+  is borrowed from the runtime.
+*/
+extern const char *forma_record_text_get(FormaRecord record, const char *path);
+
+/*
+Summary: writes a signed integer into a number, boolean or enum, saturating.
+*/
+extern NexusError *forma_record_int_set(FormaRecord record, const char *path, int64 value);
+
+/*
+Summary: writes an unsigned integer into a number, boolean or enum, saturating.
+*/
+extern NexusError *forma_record_uint_set(FormaRecord record, const char *path, uint64 value);
+
+/*
+Summary: writes a real into a number, boolean or enum, saturating.
+*/
+extern NexusError *forma_record_real_set(FormaRecord record, const char *path, real64 value);
+
+/*
+Summary: stores a copy of text in a text, or sets an enum by the name of a value.
+Params:
+  text  borrowed, NUL-terminated; may point into the document, but not into the
+    union variant that this write replaces
+Errors:
+  As the other writes, and GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND for a name the
+  enum does not declare.
+*/
+extern NexusError *forma_record_text_set(FormaRecord record, const char *path, const char *text);
+
+/*
+Summary: returns how many elements a list or array holds.
+*/
+extern uint32 forma_record_list_count_get(FormaRecord record, const char *path);
+
+/*
+Summary: changes a list's length, as forma_list_resize does.
+*/
+extern NexusError *forma_record_list_resize(FormaRecord record, const char *path, uint32 count);
+
+/*
+Summary: returns the name of the variant a union holds.
+Returns: the name, or NULL for a damaged union.
+Ownership: borrowed from the runtime.
+*/
+extern const char *forma_record_variant_get(FormaRecord record, const char *path);
+
+/*
+Summary: names the record a link refers to.
+Params: out_target  out; written only when TRUE is returned
+Returns: FALSE for a null link or one to a record that is not live.
+*/
+extern boolean forma_record_link_get(FormaRecord record, const char *path, FormaRecord *out_target);
+
+/*
+Summary: points a link at a record, or clears it.
+Params: target  borrowed; nullable, which clears the link
+Errors:
+  As the other writes. A target in another document, of another type than the
+  link's or not live asserts.
+*/
+extern NexusError *forma_record_link_set(FormaRecord record, const char *path, const FormaRecord *target);
+
+/*
+Summary: borrows any value for reading, such as an opaque value, a nested struct or an array.
+Returns: its address, laid out as its type says; NULL for a damaged document.
+Ownership: borrowed as the record, or the list holding it, is.
+*/
+extern const void *forma_record_value_get(FormaRecord record, const char *path);
+
+/*
+Summary: borrows any value for writing and marks it changed.
+Returns: its address, or NULL when the document cannot be written.
+Ownership: write through it only until the next commit.
+*/
+extern void *forma_record_value_edit(FormaRecord record, const char *path);
 
 /* -------------------------------------------------------------------------- */
 /* TRANSFORM                                                                  */
@@ -1088,20 +1326,30 @@ Summary: registers the types declared in C-like source.
 Description:
   Accepts struct, enum, union (tagged) and typedef declarations of them, the C
   scalar types with fixed widths, Nexus and stdint names, fixed arrays,
-  `T *name` as a link and `char *name` as text, the extensions text, list<T>
-  and ref<T> (also FORMA_LIST(T), FORMA_REF(T), FormaText), and the
-  annotations FORMA_DEFAULT(v), FORMA_UNIT("u") and FORMA_RANGE(a, b).
+  `T *name` as a link and `char *name` as text, `T name[]` as a growable list,
+  the extensions text, list<T> and ref<T> (also FORMA_LIST(T), FORMA_REF(T),
+  FormaText), and the annotations FORMA_DEFAULT(v), FORMA_UNIT("u") and
+  FORMA_RANGE(a, b). `T name[]` may stand anywhere in a struct, but only the
+  other spellings also compile as C.
+  A struct, union or enum may be declared where it is used; without a tag it is
+  named after the struct holding it and its first declarator, as "Agent_at".
   "typedef T Name FORMA_STRICT;" declares a strict alias and
   "FORMA_OPAQUE(Name, size, alignment);" an opaque type without hooks.
-  Comments before a field become its comment; preprocessor lines are skipped.
-  `long`, `size_t` and bit fields are rejected because their size differs
-  between machines.
-Params: source  borrowed, NUL-terminated
+  A "#define" of one number or one name is substituted where it is used; other
+  preprocessor lines are skipped, their conditions included.
+  Comments before a field become its comment. `long`, `size_t` and bit fields
+  are rejected because their size differs between machines.
+Params:
+  source    borrowed, NUL-terminated
+  out_type  out; nullable; the last struct the source defines, not counting one
+    declared within another
 Errors:
-  NULL arguments assert. Returns a FORMA_SOURCE code naming the line, or a
-  type registration error. Types declared before the fault stay registered.
+  NULL runtime or source asserts. Returns a FORMA_SOURCE code naming the line, or
+  a type registration error, and GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND when
+  out_type is given and the source defines no struct. out_type is written only
+  on success. Types declared before the fault stay registered.
 */
-extern NexusError *forma_parser_declarations_register(FormaRuntime *runtime, const char *source);
+extern NexusError *forma_parser_declarations_register(FormaRuntime *runtime, const char *source, FormaTypeDefinitionID *out_type);
 
 /*
 Summary: appends a document as readable text: its types, records and root.

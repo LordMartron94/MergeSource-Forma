@@ -13,7 +13,7 @@ static void f_test_round_trip(FormaRuntime *runtime, const FTestWorld *world) {
   FormaHandle        *handle;
   FormaHandle        *second;
   uint32              i;
-  FormaRecordIndex index;
+  FormaRecordIndex    index;
 
   handle = forma_handle_create(runtime);
   F_TEST_FAILS(forma_handle_commit(handle), GLOBAL_FORMA_HANDLE_NO_PATH);
@@ -191,13 +191,15 @@ static void f_test_bulk(FormaRuntime *runtime) {
   const void           *run;
   FormaTypeDefinitionID point;
   FormaTypeDefinitionID labelled;
-  FormaRecordIndex first = 0U;
+  FormaRecordIndex      first = 0U;
   uint32                seen  = 0U;
   uint32                count;
   uint32                i;
 
-  F_TEST_OK(forma_parser_declarations_register(runtime, "struct Point { uint32_t key; double value; };\n"
-                                                        "struct Labelled { uint64_t key; double value; char *label; int8_t small; };"));
+  F_TEST_OK(forma_parser_declarations_register(runtime,
+                                               "struct Point { uint32_t key; double value; };\n"
+                                               "struct Labelled { uint64_t key; double value; char *label; int8_t small; };",
+                                               NULL));
   point    = f_test_type(runtime, "Point");
   labelled = f_test_type(runtime, "Labelled");
   handle   = forma_handle_create(runtime);
@@ -261,18 +263,18 @@ static void f_test_reuse(FormaRuntime *runtime) {
   FormaTypeDefinitionID wide;
   FormaHandle          *handle;
   FormaField            key;
-  FormaRecordIndex index = 0U;
+  FormaRecordIndex      index = 0U;
   uint32                shape;
   uint32                i;
 
-  F_TEST_OK(forma_parser_declarations_register(runtime, "struct Wide { uint32_t key; uint8_t fill[900]; };"));
+  F_TEST_OK(forma_parser_declarations_register(runtime, "struct Wide { uint32_t key; uint8_t fill[900]; };", NULL));
   wide   = f_test_type(runtime, "Wide");
   key    = f_test_field(runtime, wide, "key");
   handle = forma_handle_create(runtime);
 
   for (i = 0U; i < 500U; i++) {
     F_TEST_OK(forma_table_record_append(handle, wide, &index));
-    forma_field_number_set(forma_table_record_edit(handle, wide, index), key, (real64)index);
+    forma_field_real_set(forma_table_record_edit(handle, wide, index), key, (real64)index);
   }
 
   /* Remove in a few patterns, then refill: every record must come back exactly once. */
@@ -287,15 +289,15 @@ static void f_test_reuse(FormaRuntime *runtime) {
     for (i = 0U; i < removed; i++) {
       F_TEST_OK(forma_table_record_append(handle, wide, &index));
       F_TEST_REQUIRE(index < 500U && index % shape == 0U && index != 0U);
-      F_TEST_REQUIRE(forma_field_number_get(forma_table_record_get(handle, wide, index), key) == 0.0);
-      forma_field_number_set(forma_table_record_edit(handle, wide, index), key, (real64)index);
+      F_TEST_REQUIRE(forma_field_real_get(forma_table_record_get(handle, wide, index), key) == 0.0);
+      forma_field_real_set(forma_table_record_edit(handle, wide, index), key, (real64)index);
     }
 
     F_TEST_REQUIRE(forma_table_slot_count_get(handle, wide) == 500U);
     F_TEST_REQUIRE(forma_table_record_count_get(handle, wide) == 500U);
 
     for (i = 0U; i < 500U; i++) {
-      F_TEST_REQUIRE(forma_field_number_get(forma_table_record_get(handle, wide, i), key) == (real64)i);
+      F_TEST_REQUIRE(forma_field_real_get(forma_table_record_get(handle, wide, i), key) == (real64)i);
     }
 
     F_TEST_OK(forma_verify_handle(handle));
