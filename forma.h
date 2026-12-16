@@ -1192,6 +1192,13 @@ extern uint32 forma_record_list_count_get(FormaRecord record, const char *path);
 Summary: changes a list's length, as forma_list_resize does.
 */
 extern NexusError *forma_record_list_resize(FormaRecord record, const char *path, uint32 count);
+/*
+Summary: borrows all elements of a record's list for writing, marking the full range changed.
+Ownership: borrowed until the list is resized or its record is removed.
+Errors: NULL/invalid path asserts; empty, corrupt or read-only lists return NULL.
+  Use value_edit for one element; this function is required for bulk writes.
+*/
+extern void *forma_record_list_edit(FormaRecord record, const char *path);
 
 /*
 Summary: returns the name of the variant a union holds.

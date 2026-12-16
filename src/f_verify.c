@@ -11,8 +11,8 @@ typedef struct FormaVerifyWalk {
 } FormaVerifyWalk;
 
 static NexusError *f_verify_fault(const FormaVerifyWalk *walk, FormaTypeDefinitionID type, const char *what) {
-  return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "a value of '%s' %s",
-                                     forma_runtime_type_get(walk->runtime, type)->definition_name, what);
+  return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_HANDLE_CORRUPT, "a value of '%s' %s", forma_runtime_type_get(walk->runtime, type)->definition_name,
+                                     what);
 }
 
 static uint_large f_verify_claim_words_get(const FormaHandle *handle) {

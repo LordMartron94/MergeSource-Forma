@@ -423,6 +423,23 @@ NexusError *forma_record_list_resize(FormaRecord record, const char *path, uint3
   return forma_list_resize(record.handle, target.type, (FormaList *)(void *)target.value, count);
 }
 
+void *forma_record_list_edit(FormaRecord record, const char *path) {
+  FormaRecordTarget target;
+  NexusError       *error = f_record_walk(record, path, FRA_WRITE, &target);
+
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS || target.value == NULL) {
+    return NULL;
+  }
+
+  if (target.definition->representation != FFR_LIST) {
+    (void)NEXUS_PROGRAM_PRECONDITION_OR_ERROR(FALSE, "not a list: '%s'", path);
+
+    return NULL;
+  }
+
+  return forma_list_edit(record.handle, target.type, *(const FormaList *)(const void *)target.value);
+}
+
 const char *forma_record_variant_get(FormaRecord record, const char *path) {
   FormaRecordTarget target;
   uint32            selected;

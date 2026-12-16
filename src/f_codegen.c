@@ -582,21 +582,23 @@ static void f_codegen_accessors_put(FormaCodegen *out, FormaTypeDefinitionID typ
     return;
   }
 
-  f_codegen_keep(out, nexus_strings_string_builder_append_formatted(
-                          out->builder,
-                          "\nstatic NEXUS_MAYBE_UNUSED const %s *%s_%s_get(const FormaHandle *handle, const %sTypes *types, FormaRecordIndex index) {\n"
-                          "  return (const %s *)forma_table_record_get(handle, types->%s, index);\n}\n",
-                          name, prefix, snake, types, name, name));
+  f_codegen_keep(out,
+                 nexus_strings_string_builder_append_formatted(
+                     out->builder,
+                     "\nstatic NEXUS_MAYBE_UNUSED const %s *%s_%s_get(const FormaHandle *handle, const %sTypes *types, FormaRecordIndex index) {\n"
+                     "  return (const %s *)forma_table_record_get(handle, types->%s, index);\n}\n",
+                     name, prefix, snake, types, name, name));
   f_codegen_keep(out, nexus_strings_string_builder_append_formatted(
                           out->builder,
                           "\nstatic NEXUS_MAYBE_UNUSED %s *%s_%s_edit(FormaHandle *handle, const %sTypes *types, FormaRecordIndex index) {\n"
                           "  return (%s *)forma_table_record_edit(handle, types->%s, index);\n}\n",
                           name, prefix, snake, types, name, name));
-  f_codegen_keep(out, nexus_strings_string_builder_append_formatted(
-                          out->builder,
-                          "\nstatic NEXUS_MAYBE_UNUSED NexusError *%s_%s_append(FormaHandle *handle, const %sTypes *types, FormaRecordIndex *out_index) {\n"
-                          "  return forma_table_record_append(handle, types->%s, out_index);\n}\n",
-                          prefix, snake, types, name));
+  f_codegen_keep(
+      out, nexus_strings_string_builder_append_formatted(
+               out->builder,
+               "\nstatic NEXUS_MAYBE_UNUSED NexusError *%s_%s_append(FormaHandle *handle, const %sTypes *types, FormaRecordIndex *out_index) {\n"
+               "  return forma_table_record_append(handle, types->%s, out_index);\n}\n",
+               prefix, snake, types, name));
 
   for (i = 0U; i < definition->info.t_struct.ordered_fields_count; i++) {
     const FormaStructFieldDefinition *field      = definition->info.t_struct.ordered_fields + i;
