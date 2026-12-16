@@ -82,6 +82,9 @@ Thread-safety: caller keeps echo alive until runtime destruction.
 */
 extern FormaRuntime *forma_runtime_create(EchoRuntime *echo, EchoSystem *parent_system);
 
+/* Summary: record-index width in bytes, for bindings to check their compiled ABI before use. */
+extern uint32 forma_record_index_size_get(void);
+
 /*
 Summary: destroys a Forma runtime and its registered definitions.
 Ownership: consumes runtime and invalidates every borrowed name and view.
@@ -653,7 +656,7 @@ typedef struct FormaOpenDescriptor {
 
 /*
 Summary: creates an empty in-memory document.
-Returns: the owned handle. It has no file until forma_handle_save_as.
+Returns: the owned handle. It has no file; forma_handle_save_as writes a copy.
 Ownership: borrows runtime, which must outlive the handle.
 Errors: NULL runtime asserts.
 */

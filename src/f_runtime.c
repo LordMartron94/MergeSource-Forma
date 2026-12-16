@@ -4,6 +4,10 @@
 #include "../forma.h"
 #include "./f_internal.h"
 
+uint32 forma_record_index_size_get(void) {
+  return (uint32)sizeof(FormaRecordIndex);
+}
+
 const FormaTypeDefinitionID forma_runtime_builtin_type_definition_id_table[FBTD_COUNT] = {
     FBTD_UINT8, FBTD_UINT16, FBTD_UINT32, FBTD_UINT64, FBTD_UINT128, FBTD_INT8,      FBTD_INT16, FBTD_INT32,
     FBTD_INT64, FBTD_REAL32, FBTD_REAL64, FBTD_REAL,   FBTD_BOOLEAN, FBTD_TIMESTAMP, FBTD_TEXT};

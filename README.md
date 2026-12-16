@@ -25,7 +25,7 @@ forma_record_text_set(ada, "items[+].name", "sword"); /* appends */
 forma_record_real_set(ada, "items[-1].weight", 3.0);  /* the last one */
 forma_handle_save_as(handle, "agents.forma");
 
-/* From here on, forma_handle_commit makes the changes durable. */
+/* save_as writes a copy; open that file for writing to commit further edits. */
 forma_handle_destroy(handle);
 ```
 
@@ -45,6 +45,7 @@ structs, unions and enums declared where they are used, `#define` constants, and
 - `forma_codegen <declarations> <prefix> <header>` writes C structs and typed accessors.
 - Custom types are registered with their size, alignment and hooks.
 - Record numbers are 32 bits; building with `FORMA_INDEX_64` makes them 64. Each build reads the other's files.
+- [Python bindings](./python/README.md) expose documents, scalar fields and leased zero-copy NumPy spans.
 
 ## Speed
 
@@ -79,3 +80,4 @@ cmake --build <release build> --target forma_marshal_benchmark
 ```
 
 See [`forma.h`](./forma.h) for the interface and [`DESIGN.md`](./DESIGN.md) for what Forma is and is not.
+The proposed [Forma Interface Definition Language](./FIDL.md) describes an optional future interface compiler.

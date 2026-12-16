@@ -17,6 +17,11 @@ if(FORMA_INDEX_64)
     target_compile_definitions(forma PUBLIC FORMA_INDEX_64)
 endif()
 
+option(FORMA_BUILD_PYTHON "Build the CPython bindings" OFF)
+if(FORMA_BUILD_PYTHON)
+    add_subdirectory(python)
+endif()
+
 add_executable(forma_codegen tools/forma_codegen.c)
 target_link_libraries(forma_codegen PRIVATE MergeSource::Options Forma::Forma)
 
