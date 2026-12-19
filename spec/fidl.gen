@@ -10,12 +10,13 @@ PARSER {
 
 CONTEXT <ROOT> {
     $whitespace = (' ' || '\t' || '\r' || '\n')+
-    $line_comment = '//' (!('\n' || '\r'))*
+    // No text of any kind holds a NUL byte: comments, documentation and strings refuse it as code does.
+    $line_comment = '//' (!('\n' || '\r' || '\x00'))*
     $block_comment_open = '/*' -> push(BLOCK_COMMENT)
     $documentation_open = '"""' -> push(DOCUMENTATION)
 
     // A string is one line with the escapes \\ \" \n \r \t; any other escape and a raw line break are errors.
-    $string = '"' ((!('"' || '\\' || '\n' || '\r')) || '\\' ('"' || '\\' || 'n' || 'r' || 't'))* '"'
+    $string = '"' ((!('"' || '\\' || '\n' || '\r' || '\x00')) || '\\' ('"' || '\\' || 'n' || 'r' || 't'))* '"'
 
     // Keywords are reserved. A longer identifier such as "format" still wins over "for" by length.
     $module = 'module' @priority(10)
@@ -90,14 +91,14 @@ CONTEXT <ROOT> {
 // Block comments do not nest.
 CONTEXT <BLOCK_COMMENT> {
     $block_comment_close = '*/' -> pop(1)
-    $block_comment_text = (!'*')+
+    $block_comment_text = (!('*' || '\x00'))+
     $block_comment_star = '*'
 }
 
 // Documentation is text between triple quotes; it may hold single and double quotes.
 CONTEXT <DOCUMENTATION> {
     $documentation_close = '"""' -> pop(1)
-    $documentation_text = (!'"')+
+    $documentation_text = (!('"' || '\x00'))+
     $documentation_quote = '"'
 }
 

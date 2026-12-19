@@ -703,9 +703,15 @@ static void fi_test_limits(const FiTestContext *context) {
   nexus_memory_deallocate(text);
 
   fi_test_limit_case(context, "NUL byte in code", H "const uint8 A\0 = 1;", NEXUS_SIZEOF(H "const uint8 A\0 = 1;") - 1U, TRUE);
-  fi_test_limit_case(context, "NUL byte in a comment", H "// a\0b\nconst uint8 A = 1;", NEXUS_SIZEOF(H "// a\0b\nconst uint8 A = 1;") - 1U, FALSE);
+  fi_test_limit_case(context, "NUL byte in a line comment", H "// a\0b\nconst uint8 A = 1;", NEXUS_SIZEOF(H "// a\0b\nconst uint8 A = 1;") - 1U,
+                     TRUE);
+  fi_test_limit_case(context, "NUL byte in a block comment", H "/* a\0b */ const uint8 A = 1;", NEXUS_SIZEOF(H "/* a\0b */ const uint8 A = 1;") - 1U,
+                     TRUE);
+  fi_test_limit_case(context, "NUL byte in documentation", H "\"\"\"a\0b\"\"\" const uint8 A = 1;",
+                     NEXUS_SIZEOF(H "\"\"\"a\0b\"\"\" const uint8 A = 1;") - 1U, TRUE);
+  fi_test_limit_case(context, "NUL byte in a string", H "type X { a: \"a\0b\" };", NEXUS_SIZEOF(H "type X { a: \"a\0b\" };") - 1U, TRUE);
   fi_test_limit_case(context, "truncated UTF-8 in code", H "const uint8 A = 1;\xE2\x82", NEXUS_SIZEOF(H "const uint8 A = 1;\xE2\x82") - 1U, TRUE);
-  fi_test_limit_case(context, "truncated UTF-8 in a comment", H "// a\xE2\x82", NEXUS_SIZEOF(H "// a\xE2\x82") - 1U, FALSE);
+  fi_test_limit_case(context, "truncated UTF-8 in a comment", H "// a\xE2\x82", NEXUS_SIZEOF(H "// a\xE2\x82") - 1U, TRUE);
   fi_test_limit_case(context, "invalid UTF-8 lead byte in code", H "const uint8 A = 1;\xFF", NEXUS_SIZEOF(H "const uint8 A = 1;\xFF") - 1U, TRUE);
   fi_test_limit_case(context, "empty source", "", 0U, TRUE);
 }
