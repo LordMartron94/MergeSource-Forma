@@ -1,0 +1,1 @@
+rules/wildcard-reexport/root/App.fidl:3:24: error: a wildcard import of module 'Lib' cannot be exported

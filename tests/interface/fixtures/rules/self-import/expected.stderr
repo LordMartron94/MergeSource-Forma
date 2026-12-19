@@ -1,0 +1,1 @@
+rules/self-import/root/App.fidl:3:8: error: import cycle: App -> App

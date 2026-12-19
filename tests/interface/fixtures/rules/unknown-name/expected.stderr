@@ -1,0 +1,1 @@
+rules/unknown-name/root/App.fidl:3:25: error: module 'Lib' does not export 'gamma'

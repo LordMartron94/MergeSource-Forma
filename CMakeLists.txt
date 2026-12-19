@@ -37,6 +37,11 @@ if(FORMA_BUILD_INTERFACE)
         PUBLIC Nexus::Nexus Echo::Echo
     )
 
+    # The command line: forma_interface check. The target has another name because the library already owns forma_interface.
+    add_executable(forma_interface_cli tools/forma_interface.c)
+    set_target_properties(forma_interface_cli PROPERTIES OUTPUT_NAME forma_interface)
+    target_link_libraries(forma_interface_cli PRIVATE MergeSource::Options Forma::Interface)
+
     # The grammar is built into the library as the exact bytes of spec/fidl.gen, so a relocated binary needs no source tree.
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/spec/fidl.gen")
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/spec/fidl.gen" forma_interface_grammar_hex HEX)
@@ -174,6 +179,51 @@ if(BUILD_TESTING AND FORMA_BUILD_INTERFACE)
     add_test(NAME forma_interface_grammar_lexical COMMAND forma_interface_grammar_tests lexical)
     add_test(NAME forma_interface_grammar_embed COMMAND forma_interface_grammar_tests embed)
     add_test(NAME forma_interface_grammar_limits COMMAND forma_interface_grammar_tests limits)
+    # The compiler API: the executable runs the module, path, limit and inspect tests; CMake scripts drive the golden text.
+    add_executable(forma_interface_compiler_tests tests/interface/fi_compiler_tests.c)
+    target_link_libraries(forma_interface_compiler_tests PRIVATE MergeSource::Options Forma::Interface Logos::Logos)
+    add_executable(forma_interface_examples tests/interface/fi_examples.c)
+    target_link_libraries(forma_interface_examples PRIVATE MergeSource::Options Forma::Interface)
+    set(forma_interface_fixtures "${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/fixtures")
+    set(forma_interface_scratch "${CMAKE_CURRENT_BINARY_DIR}/interface_scratch")
+
+    add_test(NAME forma_interface_examples
+        COMMAND ${CMAKE_COMMAND}
+            "-DCOMMAND=$<TARGET_FILE:forma_interface_examples>"
+            "-DWORKING_DIRECTORY=${forma_interface_fixtures}"
+            -DEXPECTED_STATUS=0
+            "-DEXPECTED_STDOUT=${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/expected/examples.stdout"
+            "-DEXPECTED_STDERR=${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/expected/examples.stderr"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/fi_golden_test.cmake")
+    add_test(NAME forma_interface_modules COMMAND forma_interface_compiler_tests modules)
+    set_tests_properties(forma_interface_modules PROPERTIES WORKING_DIRECTORY "${forma_interface_fixtures}")
+    add_test(NAME forma_interface_diagnostics
+        COMMAND ${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:forma_interface_cli>" "-DFIXTURES=${forma_interface_fixtures}" -DGROUP=rules
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/fi_cases_test.cmake")
+    add_test(NAME forma_interface_cli_check
+        COMMAND ${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:forma_interface_cli>" "-DFIXTURES=${forma_interface_fixtures}" -DGROUP=cli
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/fi_cases_test.cmake")
+    add_test(NAME forma_interface_inspect_modules
+        COMMAND ${CMAKE_COMMAND}
+            "-DCOMMAND=$<TARGET_FILE:forma_interface_compiler_tests>;inspect;inspect/root;Kinds;Faulty"
+            "-DWORKING_DIRECTORY=${forma_interface_fixtures}"
+            -DEXPECTED_STATUS=0
+            "-DEXPECTED_STDOUT=${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/expected/inspect_modules.json"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/fi_golden_test.cmake")
+    add_test(NAME forma_interface_paths
+        COMMAND ${CMAKE_COMMAND} "-DTEST=$<TARGET_FILE:forma_interface_compiler_tests>" "-DSCRATCH=${forma_interface_scratch}/paths" -DMODE=paths
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/fi_scratch_test.cmake")
+    add_test(NAME forma_interface_limits
+        COMMAND ${CMAKE_COMMAND} "-DTEST=$<TARGET_FILE:forma_interface_compiler_tests>" "-DSCRATCH=${forma_interface_scratch}/limits" -DMODE=limits
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/interface/fi_scratch_test.cmake")
+    # The scaling benchmark is built on request (cmake --build <directory> --target forma_interface_scaling) and is not a CTest, because
+    # its answer is a measurement: run it in a Release build and read the table.
+    add_executable(forma_interface_scaling EXCLUDE_FROM_ALL tests/interface/fi_scaling.c)
+    target_link_libraries(forma_interface_scaling PRIVATE MergeSource::Options Forma::Interface)
+
+    set_tests_properties(forma_interface_examples forma_interface_modules forma_interface_diagnostics forma_interface_cli_check
+        forma_interface_inspect_modules forma_interface_paths forma_interface_limits PROPERTIES TIMEOUT 120)
+
     add_test(NAME forma_interface_grammar_relocated
         COMMAND ${CMAKE_COMMAND}
             "-DTEST_EXECUTABLE=$<TARGET_FILE:forma_interface_grammar_tests>"

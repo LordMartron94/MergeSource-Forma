@@ -1,0 +1,1 @@
+rules/cycle/root/Right.fidl:3:8: error: import cycle: Left -> Right -> Left

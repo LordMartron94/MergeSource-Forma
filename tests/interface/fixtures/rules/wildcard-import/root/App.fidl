@@ -1,0 +1,4 @@
+module App;
+
+from Lib import *;
+export type local {kind: unsigned, bits: 8};

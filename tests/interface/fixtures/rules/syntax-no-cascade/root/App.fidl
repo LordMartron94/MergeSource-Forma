@@ -1,0 +1,4 @@
+module App;
+
+from Lib import alpha;
+from Lib import beta;

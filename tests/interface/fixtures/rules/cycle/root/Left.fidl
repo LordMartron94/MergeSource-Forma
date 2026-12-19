@@ -1,0 +1,3 @@
+module Left;
+
+import Right;

@@ -1,0 +1,1 @@
+rules/mismatch/root/Lib.fidl:1:8: error: the file declares module 'Other' but module 'Lib' was asked for

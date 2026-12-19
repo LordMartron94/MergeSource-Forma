@@ -1,0 +1,5 @@
+module Broken;
+
+from Nexus import {uint32, missing};
+export type local {kind: unsigned, bits: 8};
+export type local {kind: unsigned, bits: 16};

@@ -1,0 +1,6 @@
+module App;
+
+from Lib import alpha;
+from Lib import beta as alpha;
+type beta {kind: unsigned, bits: 8};
+from Lib import *;

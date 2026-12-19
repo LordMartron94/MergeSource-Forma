@@ -1,0 +1,3 @@
+module Other;
+
+export type extra {kind: unsigned, bits: 8};

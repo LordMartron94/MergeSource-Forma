@@ -1,0 +1,11 @@
+module Faustus;
+
+from Nexus import {uint32, size};
+
+"""The stock of one product and the length of its history."""
+export struct FaustusStockData {
+  uint32 stock;
+  size history;
+};
+
+export fn faustus_projection_stock_forecast(uint32* stock_history, uint32* out_stock_projection) -> (uint32);

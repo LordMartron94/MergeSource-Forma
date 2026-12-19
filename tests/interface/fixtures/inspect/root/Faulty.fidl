@@ -1,0 +1,5 @@
+module Faulty;
+
+from Base import {width, depth};
+import Nowhere;
+type width {kind: unsigned, bits: 8};

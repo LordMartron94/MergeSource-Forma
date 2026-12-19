@@ -1,0 +1,3 @@
+module App;
+
+from Lib import {alpha, gamma};

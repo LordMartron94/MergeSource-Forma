@@ -1,0 +1,1 @@
+rules/duplicate-root/first/App.fidl:3:8: error: module 'Lib' is in more than one root: 'rules/duplicate-root/first/Lib.fidl' and 'rules/duplicate-root/second/Lib.fidl'

@@ -1,0 +1,304 @@
+{
+  "accepted": true,
+  "modules": [
+    {
+      "name": "Base",
+      "path": "inspect/root/Base.fidl",
+      "usable": true,
+      "imports": [],
+      "declarations": [
+        {
+          "kind": "type",
+          "name": "width",
+          "exported": true,
+          "documentation": null,
+          "line": 3,
+          "column": 13
+        },
+        {
+          "kind": "type",
+          "name": "height",
+          "exported": true,
+          "documentation": null,
+          "line": 4,
+          "column": 13
+        }
+      ]
+    },
+    {
+      "name": "Other",
+      "path": "inspect/root/Other.fidl",
+      "usable": true,
+      "imports": [],
+      "declarations": [
+        {
+          "kind": "type",
+          "name": "extra",
+          "exported": true,
+          "documentation": null,
+          "line": 3,
+          "column": 13
+        }
+      ]
+    },
+    {
+      "name": "Kinds",
+      "path": "inspect/root/Kinds.fidl",
+      "usable": true,
+      "imports": [
+        {
+          "kind": "module",
+          "module": "Base",
+          "name": null,
+          "alias": "B",
+          "exported": false,
+          "line": 3,
+          "column": 8
+        },
+        {
+          "kind": "named",
+          "module": "Base",
+          "name": "width",
+          "alias": "w",
+          "exported": false,
+          "line": 4,
+          "column": 19
+        },
+        {
+          "kind": "named",
+          "module": "Base",
+          "name": "height",
+          "alias": null,
+          "exported": false,
+          "line": 4,
+          "column": 31
+        },
+        {
+          "kind": "wildcard",
+          "module": "Other",
+          "name": null,
+          "alias": null,
+          "exported": false,
+          "line": 5,
+          "column": 19
+        },
+        {
+          "kind": "named",
+          "module": "Base",
+          "name": "height",
+          "alias": "exported_height",
+          "exported": true,
+          "line": 6,
+          "column": 25
+        }
+      ],
+      "declarations": [
+        {
+          "kind": "type",
+          "name": "size",
+          "exported": true,
+          "documentation": "A documented type: \"quoted\", a backslash \\ and café in UTF-8.",
+          "line": 9,
+          "column": 13
+        },
+        {
+          "kind": "alias",
+          "name": "byte",
+          "exported": false,
+          "documentation": null,
+          "line": 10,
+          "column": 7
+        },
+        {
+          "kind": "struct",
+          "name": "Pair",
+          "exported": true,
+          "documentation": null,
+          "line": 11,
+          "column": 15
+        },
+        {
+          "kind": "union",
+          "name": "Number",
+          "exported": false,
+          "documentation": null,
+          "line": 15,
+          "column": 7
+        },
+        {
+          "kind": "opaque",
+          "name": "Handle",
+          "exported": false,
+          "documentation": null,
+          "line": 19,
+          "column": 15
+        },
+        {
+          "kind": "enum",
+          "name": "Axis",
+          "exported": false,
+          "documentation": null,
+          "line": 20,
+          "column": 6
+        },
+        {
+          "kind": "const",
+          "name": "LIMIT",
+          "exported": false,
+          "documentation": null,
+          "line": 21,
+          "column": 13
+        },
+        {
+          "kind": "config",
+          "name": "word_bits",
+          "exported": false,
+          "documentation": null,
+          "line": 22,
+          "column": 8
+        },
+        {
+          "kind": "fn",
+          "name": "go",
+          "exported": true,
+          "documentation": null,
+          "line": 23,
+          "column": 11
+        },
+        {
+          "kind": "callback",
+          "name": "Progress",
+          "exported": false,
+          "documentation": null,
+          "line": 24,
+          "column": 10
+        },
+        {
+          "kind": "resource",
+          "name": "Pool",
+          "exported": false,
+          "documentation": null,
+          "line": 25,
+          "column": 10
+        },
+        {
+          "kind": "variant",
+          "name": "Choice",
+          "exported": false,
+          "documentation": null,
+          "line": 26,
+          "column": 9
+        },
+        {
+          "kind": "when",
+          "name": null,
+          "exported": false,
+          "documentation": null,
+          "line": 27,
+          "column": 1
+        }
+      ]
+    }
+  ],
+  "diagnostics": []
+}
+--
+{
+  "accepted": false,
+  "modules": [
+    {
+      "name": "Base",
+      "path": "inspect/root/Base.fidl",
+      "usable": true,
+      "imports": [],
+      "declarations": [
+        {
+          "kind": "type",
+          "name": "width",
+          "exported": true,
+          "documentation": null,
+          "line": 3,
+          "column": 13
+        },
+        {
+          "kind": "type",
+          "name": "height",
+          "exported": true,
+          "documentation": null,
+          "line": 4,
+          "column": 13
+        }
+      ]
+    },
+    {
+      "name": "Faulty",
+      "path": "inspect/root/Faulty.fidl",
+      "usable": true,
+      "imports": [
+        {
+          "kind": "named",
+          "module": "Base",
+          "name": "width",
+          "alias": null,
+          "exported": false,
+          "line": 3,
+          "column": 19
+        },
+        {
+          "kind": "named",
+          "module": "Base",
+          "name": "depth",
+          "alias": null,
+          "exported": false,
+          "line": 3,
+          "column": 26
+        },
+        {
+          "kind": "module",
+          "module": "Nowhere",
+          "name": null,
+          "alias": null,
+          "exported": false,
+          "line": 4,
+          "column": 8
+        }
+      ],
+      "declarations": [
+        {
+          "kind": "type",
+          "name": "width",
+          "exported": false,
+          "documentation": null,
+          "line": 5,
+          "column": 6
+        }
+      ]
+    }
+  ],
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "import.unknown-name",
+      "path": "inspect/root/Faulty.fidl",
+      "line": 3,
+      "column": 26,
+      "message": "module 'Base' does not export 'depth'"
+    },
+    {
+      "severity": "error",
+      "code": "module.unresolved",
+      "path": "inspect/root/Faulty.fidl",
+      "line": 4,
+      "column": 8,
+      "message": "module 'Nowhere' was not found under any root"
+    },
+    {
+      "severity": "error",
+      "code": "name.collision",
+      "path": "inspect/root/Faulty.fidl",
+      "line": 5,
+      "column": 6,
+      "message": "the name 'width' is already bound in module 'Faulty'"
+    }
+  ]
+}

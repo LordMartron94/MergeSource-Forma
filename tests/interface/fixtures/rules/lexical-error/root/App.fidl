@@ -1,0 +1,3 @@
+module App;
+
+export type café {kind: unsigned, bits: 8};

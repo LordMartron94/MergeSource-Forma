@@ -1,0 +1,3 @@
+module Right;
+
+import Base;

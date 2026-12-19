@@ -1,0 +1,4 @@
+module Nexus;
+
+export type uint32 {kind: unsigned, bits: 32};
+export type size {kind: native_size};

@@ -1,0 +1,3 @@
+examples/roots/Broken.fidl:3:28: error: module 'Nexus' does not export 'missing'
+examples/roots/Broken.fidl:5:13: error: the name 'local' is already bound in module 'Broken'
+--

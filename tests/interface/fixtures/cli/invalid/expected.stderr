@@ -1,0 +1,1 @@
+cli/invalid/root/App.fidl:3:6: error: module 'Lib' was not found under any root

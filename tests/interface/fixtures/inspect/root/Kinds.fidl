@@ -1,0 +1,29 @@
+module Kinds;
+
+import Base as B;
+from Base import {width as w, height};
+from Other import *;
+export from Base import height as exported_height;
+
+"""A documented type: "quoted", a backslash \ and café in UTF-8."""
+export type size {kind: native_size};
+alias byte uint8;
+export struct Pair {
+  uint8 left;
+  uint8 right;
+};
+union Number {
+  uint8 small;
+  uint16 large;
+};
+opaque struct Handle;
+enum Axis : uint8 { X = 0, Y = 1 };
+const uint8 LIMIT = 10;
+config word_bits : uint32 {values: [32, 64]};
+export fn go(uint8 value) -> (uint8);
+callback Progress(real64 fraction) -> (boolean);
+resource Pool {kind: handle};
+variant Choice : uint8 { First = 0, Second = 1 };
+when (true) {
+  export type inner {kind: unsigned, bits: 8};
+}

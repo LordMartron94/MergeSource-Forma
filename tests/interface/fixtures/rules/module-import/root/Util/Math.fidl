@@ -1,0 +1,3 @@
+module Util.Math;
+
+export type number {kind: unsigned, bits: 8};

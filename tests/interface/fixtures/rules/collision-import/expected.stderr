@@ -1,0 +1,3 @@
+rules/collision-import/root/App.fidl:4:17: error: the name 'alpha' is already bound in module 'App'
+rules/collision-import/root/App.fidl:6:17: error: the name 'alpha' is already bound in module 'App'
+rules/collision-import/root/App.fidl:6:17: error: the name 'beta' is already bound in module 'App'
