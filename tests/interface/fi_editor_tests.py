@@ -98,7 +98,12 @@ with tempfile.TemporaryDirectory(prefix='fidl-lsp-') as temporary:
     expected = {('Scalar', 5), ('Pair', 23), ('Mode', 10), ('Enabled', 13), ('echo', 12), ('visit', 11),
                 ('Handle', 5), ('Kind', 10), ('Other', 5), ('Hidden', 5)}
     assert expected <= names, (expected - names, names)
-    # A constant has no symbol (its type would be taken for its name), and no type is ever reported as a declaration.
+    # Logos names a symbol after the first token of its kind below the rule, and a constant starts with its type, so the
+    # two constants of the sample (LIMIT and LAST) get no symbol. That is a limitation of the Logos mapping, which is
+    # owned by Logos and is not worked around here. Asserting the absence makes the day Logos can name them visible:
+    # this assertion then fails and the constants move into the expected symbols above.
+    assert not {'LIMIT', 'LAST'} & {name for name, kind in names}, names
+    # No type is ever reported as a declaration either: the symbols are exactly the declarations that can be named.
     assert {name for name, kind in names} == {name for name, kind in expected}, names
     assert any(location['uri'] == (root / 'types.fidl').as_uri() for location in replies[3]['result']), replies[3]
     assert any(location['uri'] == (root / 'use.fidl').as_uri() for location in replies[4]['result']), replies[4]
