@@ -11,7 +11,7 @@ remain responsibilities of the consuming application or its database.
 
 ## Build
 
-In a CMake project that supplies Forma and its dependencies, enable
+In the [parent CMake project](../README.md#dependencies-and-build), enable
 `FORMA_BUILD_PYTHON=ON` and select the intended `Python3_EXECUTABLE`. Build the
 `forma_python` target. The importable package is written to the `python`
 subdirectory of Forma's binary directory; add that directory to `PYTHONPATH`.

@@ -49,6 +49,39 @@ structs, unions and enums declared where they are used, `#define` constants, and
 - Record numbers are 32 bits; building with `FORMA_INDEX_64` makes them 64. Each build reads the other's files.
 - [Python bindings](./python/README.md) expose documents, scalar fields and leased zero-copy NumPy spans.
 
+## Dependencies and build
+
+On Debian 12, run `sudo apt install build-essential cmake git libssl-dev`.
+Other Linux systems need C and C++ compilers, CMake 3.20+, Git and OpenSSL 3
+development files. Nexus fetches stb, xxHash, BLAKE3 and Argon2 during
+configuration.
+
+Start in a new directory containing this checkout named `forma`.
+Clone the dependencies beside it.
+
+```sh
+git clone --branch public https://github.com/LordMartron94/MergeSource-Nexus.git nexus
+git clone --branch public https://github.com/LordMartron94/MergeSource-Echo.git echo
+```
+
+Save this as `CMakeLists.txt` in the same parent directory.
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(BuildForma LANGUAGES C)
+include(CTest)
+add_subdirectory(nexus)
+add_subdirectory(echo)
+add_subdirectory(forma)
+```
+
+Build from that parent directory.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2 --target forma
+```
+
 ## Speed
 
 Medians of seven runs on 1,000,000 records of 40 bytes (i7-12650H under Xen, clang -O3, 2026-12-12), in
