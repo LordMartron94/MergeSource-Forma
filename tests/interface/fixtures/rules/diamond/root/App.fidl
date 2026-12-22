@@ -1,4 +1,0 @@
-module App;
-
-import Left;
-import Right;

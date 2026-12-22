@@ -80,4 +80,3 @@ cmake --build <release build> --target forma_marshal_benchmark
 ```
 
 See [`forma.h`](./forma.h) for the interface and [`DESIGN.md`](./DESIGN.md) for what Forma is and is not.
-The proposed [Forma Interface Definition Language](./FIDL.md) describes an optional future interface compiler.

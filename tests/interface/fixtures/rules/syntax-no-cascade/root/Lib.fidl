@@ -1,4 +1,0 @@
-module Lib;
-
-export type alpha {kind: unsigned, bits: };
-export type beta {kind: unsigned, bits: 16};

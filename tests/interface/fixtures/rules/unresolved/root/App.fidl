@@ -1,4 +1,0 @@
-module App;
-
-import Util.Missing;
-from Other import thing;

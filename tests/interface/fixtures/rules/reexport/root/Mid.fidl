@@ -1,3 +1,0 @@
-module Mid;
-
-export from Lib import alpha;

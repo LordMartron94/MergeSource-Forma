@@ -1,5 +1,0 @@
-module Fixed;
-
-from Nexus import {uint32};
-export type local {kind: unsigned, bits: 8};
-export type other {kind: unsigned, bits: 16};

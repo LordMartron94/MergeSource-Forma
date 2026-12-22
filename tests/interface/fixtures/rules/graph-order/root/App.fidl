@@ -1,5 +1,0 @@
-module App;
-
-import Left;
-import Right;
-from Left import nothing;

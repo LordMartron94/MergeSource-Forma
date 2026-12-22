@@ -1,4 +1,0 @@
-rules/graph-order/root/Left.fidl:3:8: error: module 'Missing.One' was not found under any root
-rules/graph-order/root/Right.fidl:3:8: error: module 'Missing.Two' was not found under any root
-rules/graph-order/root/Right.fidl:4:8: error: module 'Missing.Three' was not found under any root
-rules/graph-order/root/App.fidl:5:18: error: module 'Left' does not export 'nothing'

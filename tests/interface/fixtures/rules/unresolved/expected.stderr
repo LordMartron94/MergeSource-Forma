@@ -1,2 +1,0 @@
-rules/unresolved/root/App.fidl:3:8: error: module 'Util.Missing' was not found under any root
-rules/unresolved/root/App.fidl:4:6: error: module 'Other' was not found under any root

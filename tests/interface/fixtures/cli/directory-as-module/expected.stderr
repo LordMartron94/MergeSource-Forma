@@ -1,1 +1,0 @@
-forma_interface: 'cli/directory-as-module/root/App.fidl' cannot be the file of module 'App': it is not a regular file (a symbolic link is not followed)

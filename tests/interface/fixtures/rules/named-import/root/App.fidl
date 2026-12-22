@@ -1,4 +1,0 @@
-module App;
-
-from Lib import {alpha as a, beta};
-export type local {kind: unsigned, bits: 8};

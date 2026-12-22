@@ -1,5 +1,0 @@
-module App;
-
-import Lib;
-import Util.Math as M;
-export type local {kind: unsigned, bits: 8};

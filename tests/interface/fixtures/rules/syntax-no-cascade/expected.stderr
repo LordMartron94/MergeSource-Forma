@@ -1,1 +1,0 @@
-rules/syntax-no-cascade/root/Lib.fidl:3:42: error: Unexpected input retained in an error node at byte 54: expected whitespace or another listed terminal (actual token kind 43)

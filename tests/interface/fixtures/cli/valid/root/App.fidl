@@ -1,3 +1,0 @@
-module App;
-
-export type local {kind: unsigned, bits: 8};

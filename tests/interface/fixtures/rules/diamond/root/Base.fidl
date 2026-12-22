@@ -1,3 +1,0 @@
-module Base;
-
-export type base {kind: unsigned, bits: 8};

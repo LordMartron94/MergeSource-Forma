@@ -1,1 +1,0 @@
-rules/unexported-name/root/App.fidl:3:17: error: module 'Lib' does not export 'hidden'

@@ -1,3 +1,0 @@
-module Other;
-
-export type alpha {kind: unsigned, bits: 8};

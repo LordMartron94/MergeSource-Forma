@@ -1,4 +1,0 @@
-module Base;
-
-export type width {kind: unsigned, bits: 16};
-export type height {kind: unsigned, bits: 16};

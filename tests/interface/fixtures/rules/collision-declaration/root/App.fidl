@@ -1,4 +1,0 @@
-module App;
-
-export type same {kind: unsigned, bits: 8};
-type same {kind: unsigned, bits: 16};

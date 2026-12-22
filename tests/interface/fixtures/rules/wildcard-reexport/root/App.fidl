@@ -1,3 +1,0 @@
-module App;
-
-export from Lib import *;

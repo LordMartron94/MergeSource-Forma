@@ -1,3 +1,0 @@
-module App;
-
-from Mid import alpha;

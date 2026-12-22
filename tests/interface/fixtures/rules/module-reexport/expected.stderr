@@ -1,1 +1,0 @@
-rules/module-reexport/root/App.fidl:3:15: error: only a named import can be exported, not module 'Lib'
