@@ -1,5 +1,7 @@
 # Forma
 
+[Architecture decision index](docs/ADR-INDEX.md)
+
 Forma owns the definition, representation and transformation of data across systemic boundaries.
 
 Types are declared as C (or registered by call). Records of them live in a document whose layout in memory is its file:

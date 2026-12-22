@@ -61,5 +61,5 @@ Three things a client should know:
 - A table of an older type converts when first used, so lost data is reported from then on.
 
 ## Decisions
-- [0001-documents-are-their-file-format](./adr/0001-documents-are-their-file-format.md)
-- [0002-one-type-system-with-opaque-custom-types](./adr/0002-one-type-system-with-opaque-custom-types.md)
+
+See the [Forma architecture decision index](docs/ADR-INDEX.md).
