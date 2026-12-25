@@ -104,7 +104,13 @@ if(BUILD_TESTING)
         DEPENDS forma_codegen "${forma_sample}"
         VERBATIM
     )
+    add_custom_target(forma_generated_headers DEPENDS "${forma_generated}")
+    # The workspace's `make check` makes these without building the rest.
+    if(TARGET ergon_generated_headers)
+        add_dependencies(ergon_generated_headers forma_generated_headers)
+    endif()
     add_executable(forma_codegen_tests tests/f_codegen_tests.c tests/f_codegen_source.c "${forma_generated}")
+    add_dependencies(forma_codegen_tests forma_generated_headers)
     target_include_directories(forma_codegen_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(forma_codegen_tests PRIVATE MergeSource::Options Forma::Forma)
     target_compile_definitions(forma_codegen_tests
