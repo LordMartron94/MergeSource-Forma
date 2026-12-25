@@ -1,0 +1,12 @@
+{
+  "depends": {"command": ["python3", "-B", "../../../scripts/run_tests.py", "--depends", "forma"]},
+  "operations": {
+    "build": {"command": ["make", "-C", "../../..", "build"]},
+    "test": {"command": ["python3", "-B", "../../../scripts/run_tests.py", "--component", "forma", "--all"]},
+    "test-affected": {"tests": {"list": ["python3", "-B", "../../../scripts/run_tests.py", "--component", "forma", "--list"],
+                                "run": ["python3", "-B", "../../../scripts/run_tests.py", "--component", "forma", "run"]}},
+    "check": {"command": ["make", "-C", "../../..", "check"]},
+    "test-sanitize": {"tests": {"list": ["python3", "-B", "../../../scripts/run_tests.py", "--component", "forma", "--sanitize", "--list"],
+                                "run": ["python3", "-B", "../../../scripts/run_tests.py", "--component", "forma", "--sanitize", "run"]}}
+  }
+}
