@@ -27,6 +27,8 @@ static const char *const f_test_record_types = "struct Item { char const *name; 
                                                "  struct Agent *best_friend;\n"
                                                "};\n";
 
+static const char *const f_test_record_person = "struct Person { char *name; enum { CALM, ALERT } mood; struct { char *code; } badge; };";
+
 #define F_TEST_RECORD_ROUNDS 4U
 #define F_TEST_RECORD_BATCH  500U
 
@@ -261,7 +263,86 @@ static void f_test_record_precision(void) {
   f_test_runtime_destroy(after);
 }
 
+static void f_test_record_texts(void) {
+  static const char *const paths[]  = {"name", "mood", "badge.code"};
+  static const char *const values[] = {"Ada", "ALERT", "A-1"};
+  static const char *const partly[] = {NULL, "CALM", NULL};
+  static const char *const wrong[]  = {"Bob", "ANGRY", "B-2"};
+
+  FTestRuntime          test = f_test_runtime_create();
+  FormaTypeDefinitionID type = 0U;
+  FormaHandle          *handle;
+  FormaRecord           person;
+
+  F_TEST_OK(forma_parser_declarations_register(test.runtime, f_test_record_person, &type));
+  handle = forma_handle_create(test.runtime);
+  F_TEST_OK(forma_record_append(handle, type, &person));
+
+  F_TEST_OK(forma_record_texts_set(person, paths, values, 3U));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "name", "Ada"));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "mood", "ALERT"));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "badge.code", "A-1"));
+
+  /* NULL leaves a field as it is. */
+  F_TEST_OK(forma_record_texts_set(person, paths, partly, 3U));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "name", "Ada"));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "mood", "CALM"));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "badge.code", "A-1"));
+
+  /* The first failure stops the call, with what came before it written. */
+  F_TEST_FAILS(forma_record_texts_set(person, paths, wrong, 3U), GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND);
+  F_TEST_REQUIRE(f_test_record_text_is(person, "name", "Bob"));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "mood", "CALM"));
+  F_TEST_REQUIRE(f_test_record_text_is(person, "badge.code", "A-1"));
+
+  forma_handle_destroy(handle);
+  f_test_runtime_destroy(test);
+}
+
+static void f_test_record_find(void) {
+  static const char *const paths[]     = {"name", "badge.code"};
+  static const char *const people[][2] = {{"Ada", "A-1"}, {"Bob", "B-2"}, {"Ada", "C-3"}, {"", "D-4"}};
+
+  FTestRuntime          test = f_test_runtime_create();
+  FormaTypeDefinitionID type = 0U;
+  FormaHandle          *handle;
+  FormaRecord           person;
+  FormaRecord           found;
+  uint32                i;
+
+  F_TEST_OK(forma_parser_declarations_register(test.runtime, f_test_record_person, &type));
+  handle = forma_handle_create(test.runtime);
+  F_TEST_REQUIRE(!forma_record_text_find(handle, type, "name", "Ada", 0U, &found));
+
+  for (i = 0U; i < 4U; i++) {
+    F_TEST_OK(forma_record_append(handle, type, &person));
+    F_TEST_OK(forma_record_texts_set(person, paths, people[i], 2U));
+  }
+
+  found = forma_record_make(handle, type, 99U);
+  F_TEST_REQUIRE(!forma_record_text_find(handle, type, "name", "Ad", 0U, &found));
+  F_TEST_REQUIRE(found.index == 99U);
+
+  F_TEST_REQUIRE(forma_record_text_find(handle, type, "badge.code", "B-2", 0U, &found));
+  F_TEST_REQUIRE(found.index == 1U && found.type == type && found.handle == handle);
+  F_TEST_REQUIRE(forma_record_text_find(handle, type, "name", "", 0U, &found) && found.index == 3U);
+
+  /* Starting past a match gives the next one. */
+  F_TEST_REQUIRE(forma_record_text_find(handle, type, "name", "Ada", 0U, &found) && found.index == 0U);
+  F_TEST_REQUIRE(forma_record_text_find(handle, type, "name", "Ada", found.index + 1U, &found) && found.index == 2U);
+  F_TEST_REQUIRE(!forma_record_text_find(handle, type, "name", "Ada", found.index + 1U, &found));
+
+  /* A removed record is not found. */
+  F_TEST_OK(forma_table_record_remove(handle, type, 0U));
+  F_TEST_REQUIRE(forma_record_text_find(handle, type, "name", "Ada", 0U, &found) && found.index == 2U);
+
+  forma_handle_destroy(handle);
+  f_test_runtime_destroy(test);
+}
+
 int main(void) {
+  f_test_record_find();
+  f_test_record_texts();
   f_test_record_paths();
   f_test_record_precision();
 

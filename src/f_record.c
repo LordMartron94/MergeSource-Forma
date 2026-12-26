@@ -251,6 +251,48 @@ NexusError *forma_record_append(FormaHandle *handle, FormaTypeDefinitionID type,
   return error;
 }
 
+boolean forma_record_text_find(FormaHandle *handle, FormaTypeDefinitionID type, const char *path, const char *text, FormaRecordIndex first_index,
+                               FormaRecord *out_record) {
+  FormaField       field = {0U, 0U, 0U};
+  FormaRecordIndex count;
+  FormaRecordIndex index;
+  NexusError      *error;
+
+  NEXUS_PROGRAM_PRECONDITION(handle != NULL, "handle must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(path != NULL, "path must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(text != NULL, "text must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(out_record != NULL, "out_record must not be NULL");
+
+  error = forma_field_resolve(handle->runtime, type, path, &field);
+
+  if (error->code != GLOBAL_NEXUS_ERROR_SUCCESS || field.representation != FFR_TEXT) {
+    (void)NEXUS_PROGRAM_PRECONDITION_OR_ERROR(FALSE, "not a text field: '%s'", path);
+
+    return FALSE;
+  }
+
+  count = forma_table_slot_count_get(handle, type);
+
+  for (index = first_index; index < count; index++) {
+    const void *record = forma_table_record_get(handle, type, index);
+    const char *held;
+
+    if (record == NULL) {
+      continue;
+    }
+
+    held = forma_field_text_get(handle, record, field);
+
+    if (held != NULL && nexus_strings_string_equals(held, text)) {
+      *out_record = forma_record_make(handle, type, index);
+
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 int64 forma_record_int_get(FormaRecord record, const char *path) {
   FormaField field;
   byte      *value;
@@ -375,6 +417,22 @@ NexusError *forma_record_text_set(FormaRecord record, const char *path, const ch
 
   return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_FORMA_TYPE_DEFINITION_NOT_FOUND, "'%s' has no value named '%s'", target.definition->definition_name,
                                      text);
+}
+
+NexusError *forma_record_texts_set(FormaRecord record, const char *const *paths, const char *const *texts, uint32 count) {
+  NexusError *error = NEXUS_PROGRAM_ERROR_SUCCESS();
+  uint32      i;
+
+  NEXUS_PROGRAM_PRECONDITION(paths != NULL, "paths must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(texts != NULL, "texts must not be NULL");
+
+  for (i = 0U; i < count && error->code == GLOBAL_NEXUS_ERROR_SUCCESS; i++) {
+    if (texts[i] != NULL) {
+      error = forma_record_text_set(record, paths[i], texts[i]);
+    }
+  }
+
+  return error;
 }
 
 uint32 forma_record_list_count_get(FormaRecord record, const char *path) {

@@ -1136,6 +1136,24 @@ Errors: as forma_table_record_append.
 extern NexusError *forma_record_append(FormaHandle *handle, FormaTypeDefinitionID type, FormaRecord *out_record);
 
 /*
+Summary: names the first live record at or after first_index whose text field holds exactly text.
+Description:
+  A scan of the table: Forma keeps no index. Pass zero to search all of it, and
+  a found record's index plus one for the next match.
+Params:
+  path        a text field, or one in nested structs, as forma_field_resolve takes it
+  text        borrowed, NUL-terminated
+  out_record  out; written only on a match
+Returns: TRUE on a match. A damaged text matches nothing.
+Errors:
+  NULL arguments assert. A type that is not a struct, an unknown field and a
+  field that is not text assert in developer builds and give FALSE in others.
+Complexity: O(records) from first_index, each compare O(length).
+*/
+extern boolean forma_record_text_find(FormaHandle *handle, FormaTypeDefinitionID type, const char *path, const char *text,
+                                      FormaRecordIndex first_index, FormaRecord *out_record);
+
+/*
 Summary: reads a number, boolean or enum as a signed integer, saturating.
 */
 extern int64 forma_record_int_get(FormaRecord record, const char *path);
@@ -1185,6 +1203,18 @@ Errors:
   enum does not declare.
 */
 extern NexusError *forma_record_text_set(FormaRecord record, const char *path, const char *text);
+
+/*
+Summary: writes several texts of one record, as forma_record_text_set for each pair in turn.
+Params:
+  paths  borrowed array of count paths
+  texts  borrowed array of count values, the one at i for paths[i]; NULL leaves
+    that field as it is. None may point at a text that this call replaces.
+Errors:
+  NULL paths or texts asserts. Returns the first failing write's error: the
+  fields before it are written and those after it are not.
+*/
+extern NexusError *forma_record_texts_set(FormaRecord record, const char *const *paths, const char *const *texts, uint32 count);
 
 /*
 Summary: returns how many elements a list or array holds.

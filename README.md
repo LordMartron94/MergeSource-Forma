@@ -25,11 +25,15 @@ forma_record_text_set(ada, "name", "Ada");
 forma_record_uint_set(ada, "id", 7U);
 forma_record_text_set(ada, "items[+].name", "sword"); /* appends */
 forma_record_real_set(ada, "items[-1].weight", 3.0);  /* the last one */
+forma_record_text_find(handle, agent, "name", "Ada", 0U, &ada); /* the first one of that name */
 forma_handle_save_as(handle, "agents.forma");
 
 /* save_as writes a copy; open that file for writing to commit further edits. */
 forma_handle_destroy(handle);
 ```
+
+`forma_record_texts_set` writes several texts of a record in one call. `forma_record_text_find` scans a table; Forma
+keeps no index.
 
 A path looks its names up on every call. In a loop over many records, resolve a `FormaField` once with
 `forma_field_resolve` and use the `forma_field_*` calls on borrowed records, or take a span.
