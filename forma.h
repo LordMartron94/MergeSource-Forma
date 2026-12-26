@@ -938,6 +938,27 @@ Errors:
 extern NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList *list, uint32 count);
 
 /*
+Summary: replaces a list's elements with copies of count elements.
+Description:
+  forma_list_resize to count, then the bytes of the elements are copied over,
+  so elements is laid out as the list's element type. Only elements that hold
+  no text or list by value can be copied so; fill the others one by one after
+  forma_list_resize.
+Params:
+  list      in/out; a member of a record borrowed for writing
+  elements  borrowed; may be NULL for a count of 0; must not overlap the list's
+            own elements
+Ownership: the list holds copies; elements is not retained.
+Errors:
+  A NULL handle or list, NULL elements with a count above 0, elements that
+  overlap the list's own, a list_type that is not a list type and an element
+  type that holds text or a list assert. Returns as forma_list_resize; the list
+  is then unchanged.
+Complexity: O(count).
+*/
+extern NexusError *forma_list_set(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList *list, const void *elements, uint32 count);
+
+/*
 Summary: adds an element holding its type's defaults and borrows it for writing.
 Params: out_element  out
 Errors: as forma_list_resize.

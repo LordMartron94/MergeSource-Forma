@@ -306,6 +306,35 @@ static void f_test_reuse(FormaRuntime *runtime) {
   forma_handle_destroy(handle);
 }
 
+static void f_test_list_set(FormaRuntime *runtime, const FTestWorld *world) {
+  const int32      numbers[] = {7, -8, 9};
+  FormaHandle     *handle    = forma_handle_create(runtime);
+  FormaRecordIndex index     = 0U;
+  FormaList       *row;
+  const int32     *stored;
+  byte            *agent;
+  void            *element;
+
+  F_TEST_OK(forma_table_record_append(handle, world->agent, &index));
+  agent = (byte *)forma_table_record_edit(handle, world->agent, index);
+  F_TEST_OK(forma_list_append(handle, world->rows_list, F_TEST_LIST(agent, world->rows), &element));
+  row = (FormaList *)element;
+
+  F_TEST_OK(forma_list_set(handle, world->row_list, row, numbers, 3U));
+  stored = (const int32 *)forma_list_get(handle, world->row_list, *row);
+  F_TEST_REQUIRE(row->count == 3U && stored != numbers && stored[0] == 7 && stored[1] == -8 && stored[2] == 9);
+
+  F_TEST_OK(forma_list_set(handle, world->row_list, row, &numbers[2], 1U));
+  stored = (const int32 *)forma_list_get(handle, world->row_list, *row);
+  F_TEST_REQUIRE(row->count == 1U && stored[0] == 9);
+
+  F_TEST_OK(forma_list_set(handle, world->row_list, row, NULL, 0U));
+  F_TEST_REQUIRE(row->count == 0U && forma_list_get(handle, world->row_list, *row) == NULL);
+  F_TEST_OK(forma_verify_handle(handle));
+
+  forma_handle_destroy(handle);
+}
+
 int main(void) {
   FTestRuntime test  = f_test_runtime_create();
   FTestWorld   world = f_test_world_register(test.runtime);
@@ -315,6 +344,7 @@ int main(void) {
   f_test_image(test.runtime, &world);
   f_test_bulk(test.runtime);
   f_test_reuse(test.runtime);
+  f_test_list_set(test.runtime, &world);
 
   f_test_runtime_destroy(test);
 

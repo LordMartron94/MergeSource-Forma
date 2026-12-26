@@ -157,6 +157,32 @@ NexusError *forma_list_resize(FormaHandle *handle, FormaTypeDefinitionID list_ty
   return NEXUS_PROGRAM_ERROR_SUCCESS();
 }
 
+NexusError *forma_list_set(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList *list, const void *elements, uint32 count) {
+  const FormaRuntimeTypeDefinition *element_definition;
+  const void                       *current;
+  NexusError                       *error;
+  uint_large                        size;
+  boolean                           overlaps;
+
+  element_definition = forma_runtime_type_get(handle->runtime, f_list_element_get(handle, list_type));
+  NEXUS_PROGRAM_PRECONDITION(list != NULL, "list must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(elements != NULL || count == 0U, "elements must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(!element_definition->holds_storage, "elements that hold text or a list cannot be copied");
+
+  size     = element_definition->size;
+  current  = forma_list_get(handle, list_type, *list);
+  overlaps = current != NULL && count > 0U && nexus_memory_ranges_overlap(current, (size_t)list->count * size, elements, (size_t)count * size);
+  NEXUS_PROGRAM_PRECONDITION(!overlaps, "elements must not overlap the list's own");
+
+  error = forma_list_resize(handle, list_type, list, count);
+
+  if (error->code == GLOBAL_NEXUS_ERROR_SUCCESS && count > 0U) {
+    nexus_memory_bytes_copy(elements, forma_list_edit(handle, list_type, *list), (uint_large)count * size);
+  }
+
+  return error;
+}
+
 NexusError *forma_list_append(FormaHandle *handle, FormaTypeDefinitionID list_type, FormaList *list, void **out_element) {
   NexusError *error;
   byte       *data;
