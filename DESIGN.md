@@ -12,7 +12,8 @@ The environment holds everything else:
 - Memory, files, maps, locks, errors, hashing and text belong to Nexus. Forma uses them.
 - Logging belongs to Echo.
 - What a record means belongs to the client.
-- Queries, indexes, relations between records beyond a stored reference, and concurrent writers are not Forma's.
+- A scan of one table for one text value is Forma's (`forma_record_text_find`). Indexes, richer queries, relations
+  between records beyond a stored reference, and concurrent writers are not.
 - Sending documents over a network is not Forma's; `forma_handle_image_write` gives the bytes.
 
 ### 2. Operational Code (Binary Distinction)
