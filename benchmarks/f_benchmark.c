@@ -170,6 +170,26 @@ static void f_benchmark_raw(const Particle *source, const uint32 *order) {
         f_benchmark_check(nexus_memory_unmap(opened, mapped)));
   }
 
+  {
+    byte      *view   = NULL;
+    uint_large mapped = 0U;
+
+    /* Mapped, so that plain C has the same zero-copy path as the libraries. */
+    F_BENCHMARK_TIME(
+        "open a file and read all", "raw C, mapped", (void)0,
+        {
+          NexusFileHandle *file;
+          void            *memory = NULL;
+
+          f_benchmark_check(nexus_filesystem_file_open(&path, NFM_READ_BINARY, &file));
+          f_benchmark_check(nexus_memory_map(file, size, NMP_READ_WRITE, NMS_PRIVATE, &memory, &mapped));
+          f_benchmark_check(nexus_filesystem_file_close(file));
+          view             = (byte *)memory;
+          f_benchmark_sink = f_benchmark_sum((const Particle *)memory, F_BENCHMARK_RECORDS);
+        },
+        f_benchmark_check(nexus_memory_unmap(view, mapped)));
+  }
+
   f_benchmark_check(nexus_filesystem_file_delete(&path));
   {
     byte      *loaded = NULL;
@@ -377,19 +397,21 @@ static void f_benchmark_forma(EchoRuntime *echo, const Particle *source, const u
   }
   forma_runtime_destroy(changed);
 
-  handle = f_benchmark_document_build(runtime, type, source);
-  F_BENCHMARK_TIME("write as text", "Forma", text = nexus_strings_string_builder_create_growable(1U << 20U),
-                   f_benchmark_check(forma_format_write(handle, &text)), nexus_strings_string_builder_destroy(&text));
-  text = nexus_strings_string_builder_create_growable(1U << 20U);
-  f_benchmark_check(forma_format_write(handle, &text));
-  F_BENCHMARK_TIME("read from text", "Forma", (void)0,
-                   f_benchmark_check(forma_format_read(runtime, nexus_strings_string_builder_string_get(&text), &other)),
-                   forma_handle_destroy(other));
-  (void)nexus_stdio_stdout_write_formatted("sizes: image %llu bytes, text %llu bytes, structs %llu bytes\n", (unsigned long long)size,
-                                           (unsigned long long)nexus_strings_string_builder_length_get(&text),
-                                           (unsigned long long)F_BENCHMARK_RECORDS * NEXUS_SIZEOF(Particle));
-  nexus_strings_string_builder_destroy(&text);
-  forma_handle_destroy(handle);
+  if (F_BENCHMARK_RECORDS == 1000000U) {
+    handle = f_benchmark_document_build(runtime, type, source);
+    F_BENCHMARK_TIME("write as text", "Forma", text = nexus_strings_string_builder_create_growable(1U << 20U),
+                     f_benchmark_check(forma_format_write(handle, &text)), nexus_strings_string_builder_destroy(&text));
+    text = nexus_strings_string_builder_create_growable(1U << 20U);
+    f_benchmark_check(forma_format_write(handle, &text));
+    F_BENCHMARK_TIME("read from text", "Forma", (void)0,
+                     f_benchmark_check(forma_format_read(runtime, nexus_strings_string_builder_string_get(&text), &other)),
+                     forma_handle_destroy(other));
+    (void)nexus_stdio_stdout_write_formatted("sizes: image %lu bytes, text %lu bytes, structs %lu bytes\n", (unsigned long)size,
+                                             (unsigned long)nexus_strings_string_builder_length_get(&text),
+                                             (unsigned long)F_BENCHMARK_RECORDS * NEXUS_SIZEOF(Particle));
+    nexus_strings_string_builder_destroy(&text);
+    forma_handle_destroy(handle);
+  }
 
   f_benchmark_check(nexus_filesystem_file_delete(&path));
   path = nexus_filesystem_path_create("f_benchmark.forma.journal");

@@ -88,10 +88,9 @@ cmake --build build --parallel 2 --target forma
 
 ## Speed
 
-Against plain structs and Eskil Steenberg's Marshal, on a million records: reading and updating in memory costs about
-the same in all three. Forma opens a file in a fraction of the time and commits a one-record change without rewriting
-it. It is slower when records are fetched one at a time, and a commit that touches nearly every page writes the data
-twice.
+Against plain structs and Eskil Steenberg's Marshal: reading and updating in memory costs about the same in all three.
+Marshal used on a mapped file opens and saves changes at least as fast as Forma, with a smaller image, but its writes
+are not atomic. Forma's commit is: a crash leaves the old document or the new one, without rewriting the whole file.
 
 [Benchmarks](./docs/benchmarks.md) has the numbers, why they come out that way, and how to run them.
 

@@ -10,6 +10,7 @@ part of the workspace; see FORMA_MARSHAL_DIRECTORY in CMakeLists.txt.
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,7 +37,7 @@ typedef struct Particle {
 
 static volatile double f_marshal_sink;
 
-#define TIME(operation, rounds, setup, work, teardown)                                                                                               \
+#define TIME_AS(operation, store, rounds, setup, work, teardown)                                                                                     \
   do {                                                                                                                                               \
     double best = 1.0e30;                                                                                                                            \
     int    round;                                                                                                                                    \
@@ -53,9 +54,11 @@ static volatile double f_marshal_sink;
       best = elapsed < best ? elapsed : best;                                                                                                        \
     }                                                                                                                                                \
                                                                                                                                                      \
-    (void)printf(F_BENCHMARK_LINE, (operation), STORE, best);                                                                                        \
+    (void)printf(F_BENCHMARK_LINE, (operation), (store), best);                                                                                      \
     (void)fflush(stdout);                                                                                                                            \
   } while (0)
+
+#define TIME(operation, rounds, setup, work, teardown) TIME_AS(operation, STORE, rounds, setup, work, teardown)
 
 static double f_marshal_now(void) {
   struct timespec now;
@@ -211,6 +214,74 @@ static void f_marshal_save(MarshalHandleHeader *handle, const char *temporary, c
   f_marshal_check(directory >= 0 && fsync(directory) == 0 && close(directory) == 0, "directory sync");
 }
 
+/* A file mapped and used where it lies, with no copy: marshal_handle_create_static. */
+typedef struct MarshalMapping {
+  MarshalHandleHeader handle;
+  uint8              *bytes;
+  size_t              size;
+} MarshalMapping;
+
+static void f_marshal_mapping_open(MarshalMapping *mapping, const char *path, int sharing, MarshalVerificationLevel level) {
+  struct stat status;
+  int         file = open(path, sharing == MAP_SHARED ? O_RDWR : O_RDONLY);
+
+  f_marshal_check(file >= 0 && fstat(file, &status) == 0, "open to map");
+  mapping->size  = (size_t)status.st_size;
+  mapping->bytes = (uint8 *)mmap(NULL, mapping->size, PROT_READ | PROT_WRITE, sharing, file, 0);
+  f_marshal_check(mapping->bytes != MAP_FAILED && close(file) == 0, "map");
+  f_marshal_check(marshal_handle_create_static(&mapping->handle, mapping->bytes, mapping->size, level) != NULL, "handle on a mapping");
+}
+
+static void f_marshal_mapping_close(MarshalMapping *mapping) {
+  marshal_handle_free(&mapping->handle);
+  f_marshal_check(munmap(mapping->bytes, mapping->size) == 0, "unmap");
+}
+
+static void f_marshal_run_mapped(const char *path, MarshalAllocationID allocation, double expected_sum) {
+  MarshalMapping mapping;
+  uint8         *data;
+  uint32         i;
+
+#define STORE_MAPPED(store, level)                                                                                                                   \
+  TIME_AS("open a file", (store), F_BENCHMARK_ROUNDS, (void)0, f_marshal_mapping_open(&mapping, path, MAP_PRIVATE, (level)),                         \
+          f_marshal_mapping_close(&mapping));                                                                                                        \
+  TIME_AS(                                                                                                                                           \
+      "open a file and read all", (store), F_BENCHMARK_ROUNDS, (void)0,                                                                              \
+      {                                                                                                                                              \
+        f_marshal_mapping_open(&mapping, path, MAP_PRIVATE, (level));                                                                                \
+        f_marshal_sink = f_marshal_sum(f_marshal_particles(&mapping.handle, allocation));                                                            \
+      },                                                                                                                                             \
+      {                                                                                                                                              \
+        f_marshal_check(f_marshal_sink == expected_sum, "mapped content");                                                                           \
+        f_marshal_mapping_close(&mapping);                                                                                                           \
+      })
+
+  STORE_MAPPED("Marshal, mapped", MARSHAL_VL_VERIFY_SILENT);
+  STORE_MAPPED("Marshal, mapped as is", MARSHAL_VL_NONE);
+
+  f_marshal_mapping_open(&mapping, path, MAP_SHARED, MARSHAL_VL_VERIFY_SILENT);
+  data = f_marshal_particles(&mapping.handle, allocation);
+
+  /* In place and durable, but not atomic: a crash may leave a record half written. */
+  TIME_AS(
+      "change one record, durable", "Marshal, mapped", F_BENCHMARK_ROUNDS, data[RECORD_ENERGY]++,
+      {
+        uint8 *page = data - ((size_t)(data - mapping.bytes) % 4096U);
+
+        f_marshal_check(msync(page, 8192U, MS_SYNC) == 0, "page sync");
+      },
+      (void)0);
+  TIME_AS(
+      "change 1% of records, durable", "Marshal, mapped", F_BENCHMARK_ROUNDS,
+      {
+        for (i = 0U; i < F_BENCHMARK_RECORDS; i += 100U) {
+          data[((size_t)i * RECORD_SIZE) + RECORD_ENERGY]++;
+        }
+      },
+      f_marshal_check(msync(mapping.bytes, mapping.size, MS_SYNC) == 0, "file sync"), (void)0);
+  f_marshal_mapping_close(&mapping);
+}
+
 static void f_marshal_run(const Particle *source, const unsigned *order) {
   Particle            *target = (Particle *)f_marshal_map((size_t)F_BENCHMARK_RECORDS * sizeof(Particle));
   MarshalHandleHeader *handle = NULL;
@@ -272,6 +343,18 @@ static void f_marshal_run(const Particle *source, const unsigned *order) {
       },
       marshal_handle_free(read));
 
+  TIME_AS(
+      "from a memory buffer", "Marshal, in place", F_BENCHMARK_ROUNDS, (void)0,
+      {
+        MarshalHandleHeader stack_handle;
+
+        f_marshal_check(marshal_handle_create_static(&stack_handle, buffer, buffer_size, MARSHAL_VL_VERIFY_SILENT) != NULL, "handle on a buffer");
+      },
+      (void)0);
+
+  /* The saved file holds what the records in memory hold now. */
+  f_marshal_save(handle, "f_marshal.tmp", "f_marshal.bin");
+
   /* The counterpart of opening a file of an older type: a member with a default is added to every record. */
   TIME(
       "open a file of an older type", F_BENCHMARK_ROUNDS, (void)0,
@@ -293,7 +376,9 @@ static void f_marshal_run(const Particle *source, const unsigned *order) {
       },
       marshal_handle_free(read));
 
-  {
+  f_marshal_run_mapped("f_marshal.bin", allocation, f_marshal_sum(data));
+
+  if (F_BENCHMARK_RECORDS == 1000000U) {
     char  *text   = NULL;
     size_t length = 0;
 
