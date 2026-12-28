@@ -88,34 +88,11 @@ cmake --build build --parallel 2 --target forma
 
 ## Speed
 
-Medians of seven runs on 1,000,000 records of 40 bytes (i7-12650H under Xen, clang -O3, 2026-12-12), in
-milliseconds. Plain structs are the floor: an array in memory, written out whole.
+Against plain structs and Eskil Steenberg's Marshal, on a million records: reading and updating in memory costs about
+the same in all three. Forma opens a file in a fraction of the time and commits a one-record change without rewriting
+it. It is slower when records are fetched one at a time, and a commit that touches nearly every page writes the data
+twice.
 
-| Operation                           | Plain structs  | Forma                              | Marshal |
-| ----------------------------------- | -------------- | ---------------------------------- | ------- |
-| Build from structs                  | 36             | 11 (bulk), 60 (record by record)   | 95      |
-| Read two fields of every record     | 3.3            | 2.8 (spans), 7.2 (record by record) | 2.9    |
-| Update three fields of every record | 4.0            | 3.6 (spans)                        | 3.7     |
-| Read at random                      | 34             | 18 (view), 36 (record by record)   | 33      |
-| To a memory buffer                  | 5.9            | 5.6                                | 6.2     |
-| From a memory buffer                | 34             | 36                                 | 36      |
-| Save a new file, durable            | 56             | 63                                 | 58      |
-| Change one record, durable          | 0.8 (in place) | 3.0 (atomic)                       | 61      |
-| Open a file and read it all         | 8.4            | 2.9, or 4.8 fully checked          | 33      |
-| Open an older type and read it all  |                | 38                                 | 74      |
-| Write as text                       |                | 1190                               | 4000    |
-
-- Saving is disk bound: each of the three varied from 45 to 75 ms between runs.
-- A record read or changed on its own costs a lookup and a check that it is live. Spans and views give the array.
-- A commit writes changed 4 KiB pages twice (journal, then in place). When nearly every page changed, it costs
-  twice a whole-file write.
-- Segments of 2 MiB and more ask for large pages. Under the Linux defaults a first touch may then wait for the kernel
-  to compact memory.
-
-```sh
-cmake --build <release build> --target forma_benchmark
-cmake -DFORMA_MARSHAL_DIRECTORY=<Marshal sources> <release build>
-cmake --build <release build> --target forma_marshal_benchmark
-```
+[Benchmarks](./docs/benchmarks.md) has the numbers, why they come out that way, and how to run them.
 
 See [`forma.h`](./forma.h) for the interface and [`DESIGN.md`](./DESIGN.md) for what Forma is and is not.

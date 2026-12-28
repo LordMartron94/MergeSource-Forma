@@ -149,18 +149,26 @@ static void f_benchmark_raw(const Particle *source, const uint32 *order) {
         (void)0);
     f_benchmark_check(nexus_filesystem_file_close(file));
   }
-  F_BENCHMARK_TIME(
-      "open a file and read all", "raw C", (void)0,
-      {
-        NexusFileHandle *file;
-        uint_large       read = 0U;
 
-        f_benchmark_check(nexus_filesystem_file_open(&path, NFM_READ_BINARY, &file));
-        f_benchmark_check(nexus_filesystem_file_read_at(file, buffer, size, 0U, &read));
-        f_benchmark_check(nexus_filesystem_file_close(file));
-        f_benchmark_sink = f_benchmark_sum((const Particle *)(const void *)buffer, F_BENCHMARK_RECORDS);
-      },
-      (void)0);
+  {
+    byte      *opened = NULL;
+    uint_large mapped = 0U;
+
+    /* Into fresh memory, as a program that has just started would, and as Marshal does. */
+    F_BENCHMARK_TIME(
+        "open a file and read all", "raw C", (void)0,
+        {
+          NexusFileHandle *file;
+          uint_large       read = 0U;
+
+          opened = (byte *)f_benchmark_map(size, &mapped);
+          f_benchmark_check(nexus_filesystem_file_open(&path, NFM_READ_BINARY, &file));
+          f_benchmark_check(nexus_filesystem_file_read_at(file, opened, size, 0U, &read));
+          f_benchmark_check(nexus_filesystem_file_close(file));
+          f_benchmark_sink = f_benchmark_sum((const Particle *)(const void *)opened, F_BENCHMARK_RECORDS);
+        },
+        f_benchmark_check(nexus_memory_unmap(opened, mapped)));
+  }
 
   f_benchmark_check(nexus_filesystem_file_delete(&path));
   {

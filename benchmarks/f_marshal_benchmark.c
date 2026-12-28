@@ -107,7 +107,7 @@ static MarshalHandleHeader *f_marshal_create(MarshalTypeID *out_type, MarshalAll
   f_marshal_check(marshal_type_sizeof(handle, *out_type) == RECORD_SIZE, "packed record size");
   *out_data = marshal_allocation_allocate(handle, F_BENCHMARK_RECORDS, *out_type, out_allocation, NULL, 0, FALSE);
   f_marshal_check(*out_data != NULL, "allocation");
-  marshal_pointer_root_set_create(handle, (char *)"particles", *out_allocation);
+  /* No named root: in a handle without a root struct, naming one adds a pointer member to Particle. The ID finds the records. */
 
   return handle;
 }
@@ -137,6 +137,30 @@ static void f_marshal_copy_out(const uint8 *data, Particle *target) {
     memcpy(target[i].velocity, record + RECORD_VELOCITY, 12U);
     target[i].alive = record[RECORD_ALIVE];
     memcpy(&target[i].energy, record + RECORD_ENERGY, 8U);
+  }
+}
+
+static uint8 *f_marshal_particles(MarshalHandleHeader *handle, MarshalAllocationID allocation) {
+  size_t        length = 0;
+  MarshalTypeID type;
+  uint8        *data = marshal_allocation_get(handle, allocation, &length, &type, NULL, NULL);
+
+  f_marshal_check(data != NULL && marshal_type_sizeof(handle, type) == RECORD_SIZE, "record lookup");
+
+  return data;
+}
+
+/* Every record read back through Marshal's own lookup must be the one written, or the timings measure something else. */
+static void f_marshal_verify_records(const uint8 *data, const Particle *source) {
+  unsigned i;
+
+  for (i = 0U; i < F_BENCHMARK_RECORDS; i++) {
+    const uint8 *record = data + ((size_t)i * RECORD_SIZE);
+
+    f_marshal_check(memcmp(record, &source[i].identifier, 4U) == 0 && memcmp(record + RECORD_POSITION, source[i].position, 12U) == 0 &&
+                        memcmp(record + RECORD_VELOCITY, source[i].velocity, 12U) == 0 && record[RECORD_ALIVE] == source[i].alive &&
+                        memcmp(record + RECORD_ENERGY, &source[i].energy, 8U) == 0,
+                    "record content");
   }
 }
 
@@ -187,14 +211,6 @@ static void f_marshal_save(MarshalHandleHeader *handle, const char *temporary, c
   f_marshal_check(directory >= 0 && fsync(directory) == 0 && close(directory) == 0, "directory sync");
 }
 
-static uint8 *f_marshal_particles(MarshalHandleHeader *handle) {
-  MarshalAllocationID allocation = marshal_pointer_root_get(handle, (char *)"particles", NULL);
-  size_t              size       = 0;
-  MarshalTypeID       type;
-
-  return marshal_allocation_get(handle, allocation, &size, &type, NULL, NULL);
-}
-
 static void f_marshal_run(const Particle *source, const unsigned *order) {
   Particle            *target = (Particle *)f_marshal_map((size_t)F_BENCHMARK_RECORDS * sizeof(Particle));
   MarshalHandleHeader *handle = NULL;
@@ -216,6 +232,7 @@ static void f_marshal_run(const Particle *source, const unsigned *order) {
 
   handle = f_marshal_create(&type, &allocation, &data);
   f_marshal_fill(data, source);
+  f_marshal_verify_records(f_marshal_particles(handle, allocation), source);
 
   TIME("read all, two fields", F_BENCHMARK_ROUNDS, (void)0, f_marshal_sink = f_marshal_sum(data), (void)0);
   TIME("update all, three fields", F_BENCHMARK_ROUNDS, (void)0, f_marshal_move(data), (void)0);
@@ -251,7 +268,7 @@ static void f_marshal_run(const Particle *source, const unsigned *order) {
       {
         read = marshal_handle_read_file((char *)"f_marshal.bin", 0, MARSHAL_VL_VERIFY_SILENT);
         f_marshal_check(read != NULL, "read file");
-        f_marshal_sink = f_marshal_sum(f_marshal_particles(read));
+        f_marshal_sink = f_marshal_sum(f_marshal_particles(read, allocation));
       },
       marshal_handle_free(read));
 
